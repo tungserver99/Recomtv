@@ -52,10 +52,11 @@ def test_explicit_model_bundle_is_verified_without_reading_promotion_pointer(tmp
         "serving_cutoff": "2025-02-14T00:00:00",
     }
     monkeypatch.setattr(runner, "load_bundle", lambda path: (None, None, manifest))
-    monkeypatch.setattr(runner, "load_bundle_fcn", lambda path, families: {})
+    monkeypatch.setattr(runner, "load_bundle_fcn", lambda path, families, device="auto": {})
     monkeypatch.setattr(runner, "bundle_identity", lambda manifest: "sha256-bundle-42")
     config = SimpleNamespace(
         uses_learned_scorers=True,
+        execution_device="auto",
         ordering=SimpleNamespace(fcn_families=()),
         root=lambda name: (_ for _ in ()).throw(AssertionError("promotion registry should not be read")),
     )

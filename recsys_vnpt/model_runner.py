@@ -271,7 +271,12 @@ def build_model(contract: FeatureContract, config: TrainingConfig) -> torch.nn.M
 
 
 def _device(requested: str | None = None, require_cuda: bool = False) -> torch.device:
-    target = torch.device(requested) if requested else torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if requested in (None, "auto"):
+        target = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    else:
+        target = torch.device(requested)
+    if target.type == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("CUDA was requested but the active PyTorch build cannot use CUDA")
     if require_cuda and target.type != "cuda":
         raise RuntimeError("CUDA was required but the active PyTorch build cannot use CUDA")
     return target

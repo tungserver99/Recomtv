@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Iterable
 from zipfile import ZipFile
 import math
 import xml.etree.ElementTree as ET
@@ -13,6 +14,16 @@ from recsys_vnpt.paths import source_artifact_path
 USER_METADATA_NAME = "month_mytv_info.parquet"
 REQUIRED_USER_COLUMNS = ("username", "province", "tentinh", "sex", "birthday", "package_code")
 REQUIRED_DURATION_COLUMNS = ("profile_id", "username", "content_id", "duration")
+LEGACY_REQUIRED_SOURCES = frozenset({
+    "duration", "mytv_vmp_content", "tags", "content_tags", USER_METADATA_NAME,
+})
+VNPT_REQUIRED_SOURCES = frozenset({
+    "watch_history_v2", "it_customer_info", "vmp_content_movie_info_updated",
+    "vmp_content_music_info_updated", "vmp_content_vod_info_updated",
+    "tag_definitions", "content_tags", "recommend_rule_full_info",
+})
+_LEGACY_MARKERS = LEGACY_REQUIRED_SOURCES - {"content_tags"}
+_VNPT_MARKERS = VNPT_REQUIRED_SOURCES - {"content_tags"}
 USER_COLUMN_ALIASES = {
     "user_name": "username",
     "province_code": "province",
@@ -45,13 +56,71 @@ def resolve_user_metadata_path(project_root: str | Path | None = None) -> Path:
     )
 
 
+def detect_data_format_from_names(names: Iterable[str | Path]) -> str:
+    """Identify a complete legacy or VNPT source layout from top-level names."""
+    present = {
+        str(name).replace("\\", "/").strip("/").split("/", 1)[0]
+        for name in names
+    }
+    legacy_complete = LEGACY_REQUIRED_SOURCES.issubset(present)
+    vnpt_complete = VNPT_REQUIRED_SOURCES.issubset(present)
+    has_legacy = bool(present & _LEGACY_MARKERS)
+    has_vnpt = bool(present & _VNPT_MARKERS)
+
+    if legacy_complete and vnpt_complete:
+        raise ValueError("Batch contains both complete legacy and VNPT layouts; provide one source format per batch")
+    if has_legacy and has_vnpt:
+        raise ValueError("Batch mixes legacy and VNPT source tables; provide one source format per batch")
+    if legacy_complete:
+        return "legacy"
+    if vnpt_complete:
+        return "vnpt"
+
+    if has_vnpt:
+        missing = sorted(VNPT_REQUIRED_SOURCES - present)
+        raise ValueError(f"Incomplete VNPT batch; missing required tables: {missing}")
+    if has_legacy:
+        missing = sorted(LEGACY_REQUIRED_SOURCES - present)
+        raise ValueError(f"Incomplete legacy batch; missing required sources: {missing}")
+    raise ValueError(f"Cannot identify source format from batch entries: {sorted(present)}")
+
+
+def detect_data_format(source: str | Path) -> str:
+    root = Path(source)
+    if not root.is_dir():
+        raise FileNotFoundError(f"Source directory does not exist: {root}")
+    try:
+        names = [path.name for path in root.iterdir()]
+        return detect_data_format_from_names(names)
+    except ValueError as error:
+        raise ValueError(f"Invalid source layout at {root}: {error}") from error
+
+
 def load_user_metadata(
     project_root: str | Path | None = None,
     path: str | Path | None = None,
     aliases: dict[str, str] | None = None,
 ) -> pd.DataFrame:
-    source = Path(path) if path is not None else resolve_user_metadata_path(project_root)
-    frame = pd.read_parquet(source)
+    if path is not None:
+        source = Path(path)
+        frame = pd.read_parquet(source)
+    else:
+        root = source_root(project_root)
+        source_format = detect_data_format(root)
+        if source_format == "vnpt":
+            from recsys_vnpt.vnpt_reader import read_customer_info
+
+            chunks = [
+                chunk.drop(columns=["source_file", "source_partition"], errors="ignore")
+                for chunk in read_customer_info(root)
+            ]
+            if not chunks:
+                raise FileNotFoundError(f"No customer metadata rows under VNPT source: {root}")
+            frame = pd.concat(chunks, ignore_index=True)
+            source = root / "it_customer_info"
+        else:
+            source = resolve_user_metadata_path(project_root)
+            frame = pd.read_parquet(source)
     rename = aliases or USER_COLUMN_ALIASES
     rename_pairs = {
         old: new

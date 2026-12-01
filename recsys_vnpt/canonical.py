@@ -502,11 +502,14 @@ def normalize_data_end_at(value: str | pd.Timestamp | None) -> pd.Timestamp | No
 
 
 def interaction_partitions_through(
-    output_dir: str | Path, end: str | pd.Timestamp
+    output_dir: str | Path,
+    end: str | pd.Timestamp,
+    start: str | pd.Timestamp | None = None,
 ) -> tuple[list[Path], int]:
-    """Return only complete date partitions through the local cutoff day."""
+    """Return date partitions intersecting ``(start, end]`` in local time."""
     cutoff = normalize_data_end_at(end)
     assert cutoff is not None
+    lower = normalize_data_end_at(start) if start is not None else None
     root = Path(output_dir)
     available = sorted(root.glob("event_date=*/part-*.parquet"))
     selected = []
@@ -515,7 +518,7 @@ def interaction_partitions_through(
             partition_date = pd.Timestamp(path.parent.name.split("=", 1)[1]).date()
         except (ValueError, IndexError):
             continue
-        if partition_date <= cutoff.date():
+        if partition_date <= cutoff.date() and (lower is None or partition_date >= lower.date()):
             selected.append(path)
     return selected, len(available)
 
@@ -524,17 +527,20 @@ def read_partitioned_interactions_until(
     output_dir: str | Path,
     end: str | pd.Timestamp,
     *,
+    start: str | pd.Timestamp | None = None,
     content_ids: set[str] | None = None,
     columns: list[str] | None = None,
     progress_callback=None,
 ) -> pd.DataFrame:
-    """Prune later date partitions and push the exact timestamp filter to Polars."""
+    """Prune date partitions and push the exact ``(start, end]`` filter to Polars."""
     cutoff = normalize_data_end_at(end)
     assert cutoff is not None
-    selected, available_count = interaction_partitions_through(output_dir, cutoff)
+    lower = normalize_data_end_at(start) if start is not None else None
+    selected, available_count = interaction_partitions_through(output_dir, cutoff, lower)
     if progress_callback:
         progress_callback(
             "interaction_partition_read", cutoff=cutoff.isoformat(),
+            start=lower.isoformat() if lower is not None else None,
             partitions_selected=len(selected), partitions_available=available_count,
         )
     if not selected:
@@ -547,6 +553,8 @@ def read_partitioned_interactions_until(
     if "create_date" not in available:
         raise ValueError("partitioned interactions are missing create_date")
     scan = scan.filter(pl.col("create_date") <= pl.lit(cutoff.to_pydatetime()))
+    if lower is not None:
+        scan = scan.filter(pl.col("create_date") > pl.lit(lower.to_pydatetime()))
     if content_ids is not None and "content_id" in available:
         scan = scan.filter(
             pl.col("content_id").cast(pl.String).is_in(sorted(map(str, content_ids)))
@@ -561,10 +569,46 @@ def read_partitioned_interactions_until(
     if progress_callback:
         progress_callback(
             "interaction_partition_read", cutoff=cutoff.isoformat(),
+            start=lower.isoformat() if lower is not None else None,
             partitions_selected=len(selected), partitions_available=available_count,
             rows_read=len(frame),
         )
     return frame.reset_index(drop=True)
+
+
+def latest_partitioned_interaction_at(
+    output_dir: str | Path,
+    fallback_path: str | Path | None = None,
+) -> pd.Timestamp:
+    """Find the latest interaction timestamp without materializing history.
+
+    Prefer date partitions; older prepared datasets may only have the canonical
+    interactions Parquet file, which Polars can still scan as a lazy aggregate.
+    """
+    paths = sorted(Path(output_dir).glob("event_date=*/part-*.parquet"))
+    import polars as pl
+
+    if paths:
+        scan = pl.scan_parquet([str(path) for path in paths])
+    elif fallback_path is not None and Path(fallback_path).exists():
+        fallback = Path(fallback_path)
+        parquet_source = str(fallback / "*.parquet") if fallback.is_dir() else str(fallback)
+        scan = pl.scan_parquet(parquet_source)
+    else:
+        raise ValueError(
+            f"no interaction date partitions at {output_dir} and no fallback Parquet at {fallback_path}"
+        )
+    if "create_date" not in scan.collect_schema().names():
+        raise ValueError(f"interaction partitions at {output_dir} are missing create_date")
+    value = scan.select(pl.col("create_date").max().alias("latest")).collect(
+        engine="streaming"
+    ).item()
+    if value is None:
+        raise ValueError(f"no valid interaction create_date found at {output_dir}")
+    timestamp = pd.Timestamp(value)
+    normalized = normalize_data_end_at(timestamp)
+    assert normalized is not None
+    return normalized
 
 
 def read_partitioned_events(

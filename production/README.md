@@ -50,6 +50,7 @@ Pass `--data-root /path/to/raw-data` to `prepare-data` to override the dashboard
 ## Data and temporal limitations
 
 - `batch_started_at` is the immutable UTC-aware time captured when the batch starts. It controls batch ordering, metadata reference year, and output filename date; it never filters training or inference interactions. `data_end_at` is optional and only selects historical interactions. `serving_cutoff` reports the actual latest interaction used by inference.
+- `inference_history_days` optionally limits only inference interactions to the N days before its effective `end_at`; `null` keeps all history. It does not affect preparation or retraining. When no manual `data_end_at` is supplied, `end_at` is derived from the latest prepared interaction, never the system clock.
 - Temporal retraining requires precise duration `create_date` values and derives adjacent, gap-free windows from the exact maximum event timestamp (or selected `data_end_at`). It rejects date-only values and does not fall back to `filename_date`. Set `time_train`, `time_valid`, and `time_test` (hours) under `batch` in `config.json`; defaults are 24 each. Three training windows each use `time_train`, followed by validation and test.
 - When `include_behavior` is enabled, behavior CSVs are also cutoff-filtered using `create_date` or the existing `event_time` alias. Files without a precise timestamp fail the batch.
 - Other catalog, tags, and user metadata are copied as the current source snapshot and are not proven point-in-time snapshots.

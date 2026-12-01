@@ -31,9 +31,9 @@ git clone https://github.com/Itvc0110/RecSys-VNPT.git && cd RecSys-VNPT
 python -m pip install -r requirements.txt
 ```
 
-Yêu cầu Python 3.10 trở lên. Cài toàn bộ dependency bằng `requirements.txt`,
-bao gồm PyTorch CUDA 12.8. Luồng batch chạy được trên CPU; scorer XGBoost và
-FCN dùng GPU CUDA khi máy có.
+Yêu cầu Python 3.13 trở lên. Cài toàn bộ dependency bằng `requirements.txt`,
+bao gồm PyTorch CUDA 12.8. Mặc định Batch CLI yêu cầu CUDA cho các scorer có GPU;
+đặt `"device": "cpu"` trong JSON nếu triển khai trên CPU.
 `scikit-learn` và `xgboost` được ghim phiên bản vì bundle huấn luyện bằng phiên
 bản khác sẽ bị từ chối thay vì được tin dùng; máy chủ retrain và máy chủ inference
 phải cài cùng một bộ requirements. Khi triển khai không kèm `.git`, đặt
@@ -103,6 +103,20 @@ bên cung cấp:
 python -m recsys_vnpt.batch_cli make-ready --batch-dir /srv/recsys/incoming/20260923T0000
 ```
 
+Mặc định `make-ready` lưu SHA-256 nội dung từng file. Khi filesystem đầu vào
+được tin cậy và cần tránh đọc toàn bộ dữ liệu chỉ để tính checksum, có thể cấu
+hình `"verify_input_hashes": false` và truyền `--config` cho `make-ready`. READY
+khi đó ghi `fingerprint_mode: metadata_path_size_mtime_v1`, dùng đường dẫn, kích
+thước và `mtime` để nhận diện dữ liệu; đây không phải checksum nội dung. Tạo
+READY mới theo cùng chế độ này sẽ kiểm tra metadata nhanh ở các job sau. Config
+cũ không có key này tiếp tục dùng SHA-256 như trước. Manifest content-hash cũ
+không có `mtime` vẫn được đọc theo quy tắc cũ. Chế độ metadata không phát hiện
+được nội dung bị thay đổi nếu kích thước không đổi, hoặc nếu cả kích thước lẫn
+`mtime` được giữ nguyên. Prepared dataset manifest lưu fingerprint mode để cache
+metadata không bị nhầm với cache SHA-256.
+
+Image Docker và các lệnh Compose được hướng dẫn tại [`DOCKER_CLI.md`](DOCKER_CLI.md).
+
 Snapshot nội dung phải có các cột `content_id`, `type_id`, `content_duration`,
 `content_status`, `content_publish_year`, `total_episode`,
 `content_category_name`, `content_country`, `createdate` và `publish_date`;
@@ -121,6 +135,8 @@ mẫu đầy đủ.
 | `input_wait_seconds`, `poll_seconds` | 3600, 30 | thời gian chờ `_READY.json` |
 | `min_free_bytes` | 10 GiB | từ chối khởi chạy khi dung lượng trống dưới `work_root` thấp hơn mức này |
 | `include_behavior` | false | nạp thêm log hành vi ngoài playback |
+| `verify_input_hashes` | true | xác minh SHA-256 của raw input; false dùng metadata path/size/mtime để tránh đọc lại toàn bộ input |
+| `inference_history_days` | `null` | giới hạn interaction lịch sử dùng cho inference về N ngày trước `end_at`; `null` dùng toàn bộ lịch sử. Không áp dụng cho retrain/Prepare Data và độc lập với `recency_max_age_days` |
 | `num_shards` | 16 | số shard profile; quyết định bộ nhớ cho mỗi shard, xem §9 |
 | `workers` | 1 | số shard được tính song song trên các process |
 | `shard_retries` | 1 | số lần tự động chạy lại shard lỗi vì nguyên nhân tạm thời (worker chết, lỗi I/O); lỗi hợp đồng không bao giờ được chạy lại |
@@ -133,7 +149,9 @@ mẫu đầy đủ.
 | `content_rank_scope` | `profile` | RRF của thứ tự nội dung tính trong từng khối (`rule`) hay trên toàn profile (`profile`) |
 | `content_fcn_family`, `routed_fallback` | `fcn_official`, `learned_rrf` | FCN dùng cho nội dung; mô hình cho profile ngoài vocabulary của FCN khi `content_ordering` là `routed` |
 | `rule_scorer_fusion_weight`, `content_scorer_fusion_weight` | 1.25, 5.0 | trọng số RRF của từng scorer học được |
-| `gbdt_backend`, `gbdt_device` | `xgboost`, `auto` | thư viện của hai scorer (`sklearn` chỉ chạy CPU; `xgboost` chạy GPU CUDA) và thiết bị (`auto`, `cuda`, `cpu`); `auto` dùng GPU nếu có |
+| `gbdt_backend` | `xgboost` | thư viện của hai scorer; `sklearn` chỉ chạy CPU, XGBoost hỗ trợ CUDA |
+| `device` | `cuda` | thiết bị chung cho GBDT và FCN trong Batch CLI: `cuda`, `cpu` hoặc `auto`; `cuda` yêu cầu GPU khả dụng, `auto` tự fallback |
+| `gbdt_device` | alias cũ | vẫn được đọc ở config cũ khi chưa đặt `device`; config mới nên chỉ dùng `device` |
 | `fcn_epochs`, `fcn_schedule_epochs` | 2, 30 | số epoch train FCN trong retrain và độ dài lịch learning rate cosine |
 | `contents_per_rule_max`, `page_content_budget` | 30, 600 | trần mỗi hàng và ngân sách toàn trang |
 | `page_dedup` | `balanced_regret` | chính sách khử trùng lặp toàn trang |

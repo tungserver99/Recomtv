@@ -1,0 +1,9 @@
+# Explicit allowlist: raw data, model bundles, generated artifacts, credentials,
+# notebooks, tests, docs, git metadata and local executables never enter context.
+**
+!requirements.txt
+!rule_info.parquet
+!recsys_vnpt/
+!recsys_vnpt/**
+recsys_vnpt/**/__pycache__/
+recsys_vnpt/**/*.pyc

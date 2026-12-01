@@ -35,6 +35,8 @@ def _preflight(config, batch_id: str) -> dict:
     return {
         "batch_id": batch_id,
         "input_fingerprint": manifest.fingerprint,
+        "input_fingerprint_mode": manifest.fingerprint_mode,
+        "source_format": manifest.source_format,
         "batch_started_at": manifest.batch_started_at.isoformat(),
         "files": len(manifest.files),
         "prepared_dataset": str(prepared.manifest_path),
@@ -62,11 +64,17 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "make-ready":
             path = write_ready_manifest(args.batch_dir)
-            manifest = load_and_validate_ready(Path(args.batch_dir), Path(args.batch_dir).name)
+            # Validate the manifest and file metadata without rereading every
+            # input's contents after it has just been written.
+            manifest = load_and_validate_ready(
+                Path(args.batch_dir), Path(args.batch_dir).name, verify_checksums=False
+            )
             result = {
                 "ready": str(path),
                 "batch_started_at": manifest.batch_started_at.isoformat(),
                 "input_fingerprint": manifest.fingerprint,
+                "fingerprint_mode": manifest.fingerprint_mode,
+                "source_format": manifest.source_format,
                 "files": len(manifest.files),
             }
         else:

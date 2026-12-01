@@ -118,7 +118,9 @@ class XGBoostHead:
         return int(self.model.get_booster().num_boosted_rounds())
 
     def predict(self, x: np.ndarray) -> np.ndarray:
-        device = resolve_device(self.device, strict=False)
+        # ``cuda`` is an explicit request and must not silently run on the CPU;
+        # ``auto`` remains the portable fallback for legacy configurations.
+        device = resolve_device(self.device, strict=self.device == "cuda")
         self.model.set_params(device=device)
         with warnings.catch_warnings():
             # Host arrays on a CUDA booster go through a DMatrix copy: correct,

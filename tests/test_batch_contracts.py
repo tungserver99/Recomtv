@@ -49,6 +49,119 @@ def test_ready_manifest_round_trips_with_a_content_fingerprint(tmp_path):
     assert first.fingerprint == second.fingerprint
 
 
+def test_ready_manifest_detects_vnpt_format_and_separates_its_fingerprint(tmp_path):
+    legacy = load_and_validate_ready(_batch(tmp_path / "legacy", "legacy"), "legacy")
+    batch = tmp_path / "vnpt" / "vnpt"
+    for table in (
+        "watch_history_v2", "it_customer_info", "vmp_content_movie_info_updated",
+        "vmp_content_music_info_updated", "vmp_content_vod_info_updated",
+        "tag_definitions", "content_tags", "recommend_rule_full_info",
+    ):
+        path = batch / table / "data_month=202611" / "part.deflate"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"source")
+    write_ready_manifest(batch, batch_started_at=BATCH_STARTED)
+
+    vnpt = load_and_validate_ready(batch, "vnpt")
+
+    assert vnpt.source_format == "vnpt"
+    assert json.loads((batch / "_READY.json").read_text())["source_format"] == "vnpt"
+    assert vnpt.fingerprint != legacy.fingerprint
+
+
+def test_source_format_detection_rejects_partial_mixed_and_unknown_layouts():
+    from recsys_vnpt.data_sources import detect_data_format_from_names
+
+    with pytest.raises(ValueError, match="Incomplete VNPT"):
+        detect_data_format_from_names(["watch_history_v2", "it_customer_info"])
+    with pytest.raises(ValueError, match="mixes legacy and VNPT"):
+        detect_data_format_from_names(["watch_history_v2", "duration"])
+    with pytest.raises(ValueError, match="Cannot identify"):
+        detect_data_format_from_names(["unrecognized_table"])
+
+
+def test_metadata_ready_manifest_skips_content_hashes_and_checks_mtime(tmp_path, monkeypatch):
+    import recsys_vnpt.batch_contracts as contracts
+
+    batch = tmp_path / "b1"
+    for relative in (
+        "duration/part.csv",
+        "mytv_vmp_content/20250101/content_movie.json",
+        "tags/20250101/TAG.json",
+        "content_tags/20250101/CONTENT_TO_TAG.json",
+        "month_mytv_info.parquet",
+    ):
+        path = batch / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(relative, encoding="utf-8")
+
+    def fail_hash(_path):
+        raise AssertionError("metadata mode must not read file contents")
+
+    monkeypatch.setattr(contracts, "sha256_file", fail_hash)
+    write_ready_manifest(batch, batch_started_at=BATCH_STARTED, verify_input_hashes=False)
+    raw = json.loads((batch / "_READY.json").read_text())
+    assert raw["fingerprint_mode"] == "metadata_path_size_mtime_v1"
+    assert all("sha256" not in row and "modified_ns" in row for row in raw["files"])
+
+    manifest = load_and_validate_ready(batch, "b1", verify_checksums=False)
+    assert manifest.fingerprint_mode == "metadata_path_size_mtime_v1"
+    assert manifest.fingerprint
+
+    path = batch / "duration/part.csv"
+    stat = path.stat()
+    import os
+
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
+    with pytest.raises(BatchError, match="mtime mismatch"):
+        load_and_validate_ready(batch, "b1", verify_checksums=False)
+
+
+def test_metadata_manifest_cannot_claim_content_checksum_verification(tmp_path):
+    batch = tmp_path / "b1"
+    for relative in (
+        "duration/part.csv",
+        "mytv_vmp_content/20250101/content_movie.json",
+        "tags/20250101/TAG.json",
+        "content_tags/20250101/CONTENT_TO_TAG.json",
+        "month_mytv_info.parquet",
+    ):
+        path = batch / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(relative, encoding="utf-8")
+    write_ready_manifest(batch, batch_started_at=BATCH_STARTED, verify_input_hashes=False)
+    with pytest.raises(BatchError, match="metadata fingerprint"):
+        load_and_validate_ready(batch, "b1", verify_checksums=True)
+
+
+def test_batch_config_hash_verification_defaults_to_legacy_behavior(tmp_path):
+    roots = {name: str(tmp_path) for name in ("incoming_root", "work_root", "delivery_root", "model_registry")}
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps(roots))
+    assert load_config(config_path).verify_input_hashes is True
+    config_path.write_text(json.dumps({**roots, "verify_input_hashes": False}))
+    assert load_config(config_path).verify_input_hashes is False
+
+
+def test_default_batch_id_does_not_change_model_or_prepared_cache_identity(tmp_path):
+    roots = {name: str(tmp_path) for name in ("incoming_root", "work_root", "delivery_root", "model_registry")}
+    first = BatchConfig(**roots, default_batch_id="data")
+    second = BatchConfig(**roots, default_batch_id="customer-batch")
+
+    assert first.page_fingerprint() == second.page_fingerprint()
+
+
+def test_one_model_device_defaults_to_cuda_and_overrides_legacy_gbdt_device(tmp_path):
+    roots = {name: str(tmp_path) for name in ("incoming_root", "work_root", "delivery_root", "model_registry")}
+    default = BatchConfig(**roots)
+    legacy = BatchConfig(**roots, gbdt_device="cpu")
+    shared = BatchConfig(**roots, device="cuda", gbdt_device="cpu")
+
+    assert default.execution_device == "cuda"
+    assert legacy.execution_device == "cpu"
+    assert shared.execution_device == "cuda"
+
+
 @pytest.mark.parametrize(
     "tamper, message",
     [

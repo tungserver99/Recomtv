@@ -21,6 +21,7 @@ def test_make_ready_cli_assigns_batch_start_without_cutoff_argument(tmp_path, ca
     result = json.loads(capsys.readouterr().out)
     assert exit_code == 0
     assert result["batch_started_at"].endswith("+00:00")
+    assert result["source_format"] == "legacy"
     assert "data_cutoff" not in result
 
 

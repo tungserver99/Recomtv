@@ -133,6 +133,7 @@ def write_prepared_dataset_manifest(
         "batch_id": input_manifest.batch_id,
         "batch_started_at": input_manifest.batch_started_at.isoformat(),
         "input_fingerprint": input_manifest.fingerprint,
+        "input_fingerprint_mode": input_manifest.fingerprint_mode,
         "preparation_config": preparation_config(config, input_manifest.batch_started_at),
         "preparation_config_hash": paths.config_hash,
         "artifact_key": paths.artifact_key,
@@ -140,6 +141,8 @@ def write_prepared_dataset_manifest(
         "updated_at": datetime.now(timezone.utc).isoformat(),
         "timings_seconds": timings or {},
     }
+    if input_manifest.source_format != "legacy":
+        payload["source_format"] = input_manifest.source_format
     if error:
         payload["error"] = error
     if status == "READY":
@@ -217,6 +220,10 @@ def load_prepared_dataset(config: BatchConfig, input_manifest: ReadyManifest) ->
         "artifact_key": paths.artifact_key,
     }
     mismatches = [name for name, value in expected.items() if payload.get(name) != value]
+    if payload.get("input_fingerprint_mode", "content_sha256") != input_manifest.fingerprint_mode:
+        mismatches.append("input_fingerprint_mode")
+    if payload.get("source_format", "legacy") != input_manifest.source_format:
+        mismatches.append("source_format")
     if mismatches:
         raise _unavailable(config, input_manifest.batch_id, f"prepared dataset manifest mismatch: {mismatches}")
 

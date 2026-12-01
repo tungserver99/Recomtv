@@ -163,7 +163,9 @@ def bundle_identity(manifest: dict[str, Any]) -> str:
     return manifest.get("bundle_sha256", manifest["model_sha256"])
 
 
-def load_bundle_fcn(bundle: str | Path, families: tuple[str, ...]) -> dict[str, FcnModel]:
+def load_bundle_fcn(
+    bundle: str | Path, families: tuple[str, ...], device: str = "auto"
+) -> dict[str, FcnModel]:
     """The bundle's FCN models for ``families``, each verified against its hash."""
     manifest = read_bundle_manifest(bundle)
     stored = manifest.get("fcn", {})
@@ -178,7 +180,7 @@ def load_bundle_fcn(bundle: str | Path, families: tuple[str, ...]) -> dict[str, 
             path = Path(bundle) / FCN_DIR / family / name
             if not path.is_file() or sha256_file(path) != digest:
                 raise BundleError(f"bundle FCN file is missing or corrupt: {path}")
-    return load_fcn_models(Path(bundle) / FCN_DIR, families)
+    return load_fcn_models(Path(bundle) / FCN_DIR, families, device=device)
 
 
 def promoted_bundle(registry: str | Path) -> Path | None:

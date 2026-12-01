@@ -115,6 +115,44 @@ def test_prepared_dataset_is_pinned_to_input_and_prepare_configuration(tmp_path)
     assert error.value.code == "PREPARED_DATA_UNAVAILABLE"
 
 
+def test_vnpt_prepared_manifest_records_the_input_format(tmp_path):
+    config = _config(tmp_path)
+    manifest = replace(_manifest(config), source_format="vnpt")
+    paths = prepared_dataset_paths(config, manifest)
+    _materialize_prepared_tree(paths, config.domain)
+
+    write_prepared_dataset_manifest(config, manifest, status="READY")
+    dataset = load_prepared_dataset(config, manifest)
+
+    assert dataset.manifest["source_format"] == "vnpt"
+
+
+def test_default_batch_id_does_not_change_prepared_dataset_cache_key(tmp_path):
+    config = _config(tmp_path)
+    manifest = _manifest(config)
+    changed_default = replace(config, default_batch_id="another-batch")
+
+    assert config.page_fingerprint() == changed_default.page_fingerprint()
+    assert prepared_dataset_paths(config, manifest).artifact_key == prepared_dataset_paths(
+        changed_default, manifest
+    ).artifact_key
+
+
+@pytest.mark.parametrize("verify_input_hashes", [False, True])
+def test_input_validation_uses_configured_hash_policy(tmp_path, monkeypatch, verify_input_hashes):
+    config = _config(tmp_path, verify_input_hashes=verify_input_hashes)
+    observed = []
+    monkeypatch.setattr(
+        runner,
+        "load_and_validate_ready",
+        lambda _path, _batch_id, *, verify_checksums: observed.append(verify_checksums) or None,
+    )
+
+    runner._validate_input(config, "b1")
+
+    assert observed == [verify_input_hashes]
+
+
 def test_prepared_dataset_rejects_missing_or_changed_artifacts(tmp_path):
     config = _config(tmp_path)
     manifest = _manifest(config)

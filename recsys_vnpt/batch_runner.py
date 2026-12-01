@@ -196,8 +196,10 @@ def _validate_input(
     config: BatchConfig,
     batch_id: str,
     *,
-    verify_checksums: bool = True,
+    verify_checksums: bool | None = None,
 ) -> ReadyManifest:
+    if verify_checksums is None:
+        verify_checksums = config.verify_input_hashes
     manifest = load_and_validate_ready(
         config.root("incoming_root") / batch_id,
         batch_id,
@@ -313,7 +315,9 @@ def run_prepare_data_batch(config: BatchConfig, batch_id: str) -> dict[str, Any]
                 }
 
             full_validation_started = time.perf_counter()
-            verified_manifest = _validate_input(config, batch_id, verify_checksums=True)
+            verified_manifest = _validate_input(
+                config, batch_id, verify_checksums=config.verify_input_hashes
+            )
             if verified_manifest.fingerprint != manifest.fingerprint:
                 raise BatchError(
                     "INPUT_INTEGRITY",
@@ -325,6 +329,7 @@ def run_prepare_data_batch(config: BatchConfig, batch_id: str) -> dict[str, Any]
                 "input_validation_timing",
                 quick_seconds=full_validation_started - validation_started,
                 checksum_seconds=time.perf_counter() - full_validation_started,
+                hashes_enabled=config.verify_input_hashes,
             )
 
             status.transition(
@@ -390,23 +395,29 @@ def sample_profiles(profile_ids: list[str], limit: int) -> list[str]:
     return sorted(profile_ids, key=lambda pid: hashlib.sha256(pid.encode("utf-8")).hexdigest())[:limit]
 
 
-def _profile_ids(domain: str, data_end_at=None, progress_callback=None) -> list[str]:
-    if data_end_at is not None:
-        canonical = data_artifact_path("canonical", domain, project_root=PROJECT_ROOT)
-        from recsys_vnpt.prepare import _read_canonical_interactions
+def _profile_ids(
+    domain: str,
+    data_end_at=None,
+    progress_callback=None,
+    data_start_at=None,
+) -> list[str]:
+    canonical = data_artifact_path("canonical", domain, project_root=PROJECT_ROOT)
+    from recsys_vnpt.prepare import _read_canonical_interactions
 
-        interactions = _read_canonical_interactions(
-            canonical / "interactions.parquet",
-            columns=["profile_id"],
-            data_end_at=data_end_at,
-            progress_callback=progress_callback,
-        )
-        return interactions["profile_id"].astype(str).drop_duplicates().tolist()
-    mapping = pd.read_parquet(
-        data_artifact_path("canonical", domain, "profile_mapping.parquet", project_root=PROJECT_ROOT),
+    interactions = _read_canonical_interactions(
+        canonical / "interactions.parquet",
         columns=["profile_id"],
+        data_end_at=data_end_at,
+        progress_callback=progress_callback,
+        data_start_at=data_start_at,
     )
-    return mapping["profile_id"].astype(str).drop_duplicates().tolist()
+    active_profiles = set(interactions["profile_id"].dropna().astype(str))
+    mapped_profiles = set(
+        pd.read_parquet(
+            canonical / "profile_mapping.parquet", columns=["profile_id"]
+        )["profile_id"].dropna().astype(str)
+    )
+    return sorted(active_profiles & mapped_profiles)
 
 
 def _promoted(
@@ -439,7 +450,7 @@ def _promoted(
         model_source = "promoted"
     try:
         _, _, manifest = load_bundle(bundle)
-        load_bundle_fcn(bundle, config.ordering.fcn_families)
+        load_bundle_fcn(bundle, config.ordering.fcn_families, device=config.execution_device)
     except (BundleError, OSError, ValueError, KeyError) as error:
         raise BatchError("MODEL_UNAVAILABLE", str(error)) from error
     return bundle, {
@@ -467,7 +478,13 @@ def assign_shards(profile_ids: list[str], num_shards: int) -> list[list[str]]:
     return shards
 
 
-def _serving_context(config: BatchConfig, bundle: str | None, data_end_at=None, progress_callback=None):
+def _serving_context(
+    config: BatchConfig,
+    bundle: str | None,
+    data_end_at=None,
+    progress_callback=None,
+    data_start_at=None,
+):
     from recsys_vnpt.serving import (
         _member_id_map,
         load_serving_context,
@@ -491,14 +508,17 @@ def _serving_context(config: BatchConfig, bundle: str | None, data_end_at=None, 
         config.assembly,
         data_end_at=data_end_at,
         progress_callback=progress_callback,
+        data_start_at=data_start_at,
     )
     rule_model = content_model = None
     fcn = {}
     if bundle is not None:
         rule_model, content_model, _ = load_bundle(bundle)
-        serve_on(rule_model, config.gbdt_device)
-        serve_on(content_model, config.gbdt_device)
-        fcn = load_bundle_fcn(bundle, config.ordering.fcn_families)
+        serve_on(rule_model, config.execution_device)
+        serve_on(content_model, config.execution_device)
+        fcn = load_bundle_fcn(
+            bundle, config.ordering.fcn_families, device=config.execution_device
+        )
     context = with_scorers(context, config.ordering, rule_model, content_model, fcn)
     return context, _member_id_map(context.profiles)
 
@@ -578,7 +598,7 @@ _WORKER: dict[str, Any] = {}
 def _init_worker(
     config_fields: dict[str, Any], bundle: str | None, roots: dict[str, str],
     data_end_at=None, status_path: str | None = None, batch_id: str | None = None,
-    run_id: str | None = None,
+    run_id: str | None = None, data_start_at=None,
 ) -> None:
     os.environ.update(roots)
     config = BatchConfig(**config_fields)
@@ -588,7 +608,9 @@ def _init_worker(
         os.environ.pop("RECSYS_VNPT_DATA_END_AT", None)
     _WORKER["config"] = config
     log = BatchStatus(Path(status_path), batch_id, "inference", run_id).log if status_path and batch_id else None
-    _WORKER["context"], _WORKER["member_ids"] = _serving_context(config, bundle, data_end_at, log)
+    _WORKER["context"], _WORKER["member_ids"] = _serving_context(
+        config, bundle, data_end_at, log, data_start_at
+    )
 
 
 def _worker_shard(directory: str, profile_ids: list[str], identity: dict[str, Any]) -> dict[str, Any]:
@@ -609,13 +631,16 @@ def _compute_shards(
     results: dict[int, dict[str, Any]],
     log,
     data_end_at=None,
+    data_start_at=None,
 ) -> list[tuple[int, BaseException]]:
     """One pass over ``pending``; returns the shards that failed for reasons a
     retry can fix. A contract failure (BatchError) is never retried."""
     failures: list[tuple[int, BaseException]] = []
     if config.workers == 1:
         try:
-            context, member_ids = _serving_context(config, bundle_path, data_end_at, log)
+            context, member_ids = _serving_context(
+                config, bundle_path, data_end_at, log, data_start_at
+            )
         except (BatchError, MemoryError):
             raise
         except Exception as error:
@@ -648,6 +673,7 @@ def _compute_shards(
             str(getattr(getattr(log, "__self__", None), "path", "")) or None,
             getattr(getattr(log, "__self__", None), "batch_id", None),
             getattr(getattr(log, "__self__", None), "run_id", None),
+            data_start_at,
         ),
     ) as pool:
         futures = {
@@ -677,6 +703,7 @@ def run_shards(
     reuse: bool,
     log=None,
     data_end_at=None,
+    data_start_at=None,
 ) -> list[dict[str, Any]]:
     """Compute every shard not already verified under ``shard_root``.
 
@@ -708,7 +735,9 @@ def run_shards(
     for attempt in range(config.shard_retries + 1):
         if not pending:
             break
-        failures = _compute_shards(config, pending, bundle_path, results, log, data_end_at)
+        failures = _compute_shards(
+            config, pending, bundle_path, results, log, data_end_at, data_start_at
+        )
         if not failures:
             break
         if attempt == config.shard_retries:
@@ -853,6 +882,11 @@ def _run(
                         "CONFIG_INVALID",
                         f"run_id {run_id} was already used with a different {key}",
                     )
+                if key not in recorded and value is not None:
+                    raise BatchError(
+                        "CONFIG_INVALID",
+                        f"run_id {run_id} predates the required {key} identity; use a new run_id",
+                    )
         if allow_already_done and previous and previous["phase"] == status.phases[-1]:
             status.log("already_done", phase=previous["phase"])
             return {"status": "already_done", "run_id": run_id, **previous["details"]}
@@ -890,7 +924,7 @@ def run_inference_batch(
     run_id: str | None = None,
     model_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    from recsys_vnpt.canonical import normalize_data_end_at
+    from recsys_vnpt.canonical import latest_partitioned_interaction_at, normalize_data_end_at
 
     cutoff = normalize_data_end_at(data_end_at) if data_end_at is not None else None
 
@@ -900,14 +934,22 @@ def run_inference_batch(
         delivery = config.root("delivery_root")
         wait_for_ready(config.root("incoming_root") / batch_id, config.input_wait_seconds, config.poll_seconds)
         status.transition("VALIDATING_INPUT")
-        manifest = _validate_input(config, batch_id, verify_checksums=False)
+        manifest = _validate_input(config, batch_id)
         try:
             current = read_current_delivery(delivery)
         except (OSError, ValueError, KeyError) as error:
             raise BatchError("PUBLISH_FAILED", f"current delivery is unreadable: {error}") from error
         if current and current.get("run_id") == status.run_id:
-            if current.get("data_end_at") != (cutoff.isoformat() if cutoff is not None else None):
-                raise BatchError("CONFIG_INVALID", "run_id was already published with a different data_end_at")
+            expected = {
+                "data_end_at": cutoff.isoformat() if cutoff is not None else None,
+                "inference_history_days": config.inference_history_days,
+            }
+            mismatches = [key for key, value in expected.items() if current.get(key) != value]
+            if mismatches:
+                raise BatchError(
+                    "CONFIG_INVALID",
+                    f"run_id was already published with different inference settings: {mismatches}",
+                )
             status.transition("PUBLISHED", generation=current["generation"], recovered=True)
             return {"status": "already_published", "run_id": status.run_id,
                     "generation": current["generation"], "files": current.get("files", {})}
@@ -932,12 +974,38 @@ def run_inference_batch(
         )
 
         with _roots(config.root("incoming_root") / batch_id, data_root, data_end_at=cutoff):
+            inference_end_at = cutoff
+            if inference_end_at is None:
+                interactions_by_date = data_root / "canonical" / config.domain / "interactions_by_date"
+                status.log("resolving_inference_end_at", source="latest_interaction")
+                try:
+                    inference_end_at = latest_partitioned_interaction_at(
+                        interactions_by_date,
+                        fallback_path=data_root / "canonical" / config.domain / "interactions.parquet",
+                    )
+                except (OSError, ValueError) as error:
+                    raise BatchError(
+                        "INPUT_INTEGRITY",
+                        f"cannot determine inference end_at from prepared interactions: {error}",
+                    ) from error
+            history_start_at = (
+                inference_end_at - pd.Timedelta(days=config.inference_history_days)
+                if config.inference_history_days is not None else None
+            )
+            window_details = {
+                "end_at": inference_end_at.isoformat(),
+                "start_at": history_start_at.isoformat() if history_start_at is not None else None,
+                "inference_history_days": config.inference_history_days,
+                "cutoff_source": "data_end_at" if cutoff is not None else "latest_interaction",
+            }
+            status.log("inference_window", **window_details)
             normalized_model_path = (
                 str(Path(model_path).expanduser().resolve()) if model_path is not None else None
             )
             status.transition(
                 "LOADING_MODEL",
                 data_end_at=cutoff.isoformat() if cutoff is not None else None,
+                **window_details,
                 requested_model_path=normalized_model_path,
                 model_source="explicit" if model_path is not None else "promoted",
             )
@@ -953,12 +1021,26 @@ def run_inference_batch(
                         f"selected model was trained through {trained_through}; it contains data after "
                         f"the requested inference cutoff {cutoff}",
                     )
-            profile_ids = sample_profiles(_profile_ids(config.domain, cutoff, status.log), config.max_profiles)
+            profile_ids = _profile_ids(
+                config.domain,
+                inference_end_at,
+                status.log,
+                data_start_at=history_start_at,
+            )
+            if not profile_ids:
+                bounds = (
+                    f"{history_start_at.isoformat()} < create_date <= {inference_end_at.isoformat()}"
+                    if history_start_at is not None
+                    else f"create_date <= {inference_end_at.isoformat()}"
+                )
+                raise BatchError("INFERENCE_FAILED", f"no interactions found for inference range: {bounds}")
+            profile_ids = sample_profiles(profile_ids, config.max_profiles)
             status.transition(
                 "RUNNING_SHARDS",
                 profiles=len(profile_ids),
                 num_shards=config.num_shards,
                 workers=config.workers,
+                **window_details,
                 **bundle_info,
             )
             stage_started = time.perf_counter()
@@ -968,10 +1050,13 @@ def run_inference_batch(
                 "page_fingerprint": config.page_fingerprint(),
                 "code_version": code_version(),
                 "data_end_at": cutoff.isoformat() if cutoff is not None else None,
+                "end_at": inference_end_at.isoformat(),
+                "start_at": history_start_at.isoformat() if history_start_at is not None else None,
+                "inference_history_days": config.inference_history_days,
             }
             shards = run_shards(
                 config, profile_ids, work / "shards", identity, bundle, True,
-                status.log, data_end_at=cutoff,
+                status.log, data_end_at=inference_end_at, data_start_at=history_start_at,
             )
             timings["shards_seconds"] = time.perf_counter() - stage_started
 
@@ -1007,6 +1092,7 @@ def run_inference_batch(
                     "batch_started_at": manifest.batch_started_at.isoformat(),
                     "serving_cutoff": shards[0]["serving_cutoff"] if shards else None,
                     "data_end_at": cutoff.isoformat() if cutoff is not None else None,
+                    **window_details,
                     "run_id": status.run_id,
                     "profiles": len(profile_ids),
                     "page_fingerprint": config.page_fingerprint(),
@@ -1022,6 +1108,7 @@ def run_inference_batch(
             "status": "published",
             "run_id": status.run_id,
             "data_end_at": cutoff.isoformat() if cutoff is not None else None,
+            **window_details,
             "serving_cutoff": shards[0]["serving_cutoff"] if shards else None,
             "generation": generation,
             "files": snapshot["files"],
@@ -1042,6 +1129,7 @@ def run_inference_batch(
         expected_details={
             "data_end_at": cutoff.isoformat() if cutoff is not None else None,
             "requested_model_path": str(Path(model_path).expanduser().resolve()) if model_path is not None else None,
+            "inference_history_days": config.inference_history_days,
         },
     )
 
@@ -1084,7 +1172,7 @@ def _evaluate_here(config: BatchConfig, bundle: Path | None = None) -> dict[str,
     ordering = OrderingConfig()
     if bundle is not None:
         rule_model, content_model, _ = load_bundle(bundle)
-        fcn = load_bundle_fcn(bundle, config.ordering.fcn_families)
+        fcn = load_bundle_fcn(bundle, config.ordering.fcn_families, device=config.execution_device)
         ordering = config.ordering
     result = evaluate_popularity_baseline(
         PROJECT_ROOT,
@@ -1112,7 +1200,7 @@ def _evaluate_here(config: BatchConfig, bundle: Path | None = None) -> dict[str,
         content_scorer_model=content_model,
         fcn_models=fcn,
         gbdt_backend=config.gbdt_backend,
-        gbdt_device=config.gbdt_device,
+        gbdt_device=config.execution_device,
     )
     return {
         "run_id": result.manifest.run_id,
@@ -1193,7 +1281,7 @@ def run_retrain_batch(
         started = time.perf_counter()
         wait_for_ready(config.root("incoming_root") / batch_id, config.input_wait_seconds, config.poll_seconds)
         status.transition("VALIDATING_INPUT")
-        manifest = _validate_input(config, batch_id, verify_checksums=False)
+        manifest = _validate_input(config, batch_id)
         status.transition("LOADING_PREPARED_DATA", input_fingerprint=manifest.fingerprint)
         prepared = load_prepared_dataset(config, manifest)
         data_root = prepared.artifact_root
@@ -1253,13 +1341,13 @@ def run_retrain_batch(
             try:
                 status.log("scorer_training", scorer="rule", status="started")
                 rule_model = train_rule_scorer(
-                    canonical, loader, backend=config.gbdt_backend, device=config.gbdt_device
+                    canonical, loader, backend=config.gbdt_backend, device=config.execution_device
                 )
                 status.log("scorer_training", scorer="rule", status="completed")
                 status.log("scorer_training", scorer="content", status="started")
                 content_model = train_content_scorer(
                     canonical, pd.Timestamp(serving_cutoff), loader,
-                    backend=config.gbdt_backend, device=config.gbdt_device,
+                    backend=config.gbdt_backend, device=config.execution_device,
                 )
                 status.log("scorer_training", scorer="content", status="completed")
                 fcn_dirs = {}
@@ -1269,6 +1357,7 @@ def run_retrain_batch(
                     fit_fcn(
                         canonical, config.domain, family, fcn_dirs[family],
                         epochs=config.fcn_epochs, schedule_epochs=config.fcn_schedule_epochs,
+                        device=config.execution_device,
                     )
                     status.log("fcn_training", family=family, status="completed")
             except Exception as error:
@@ -1369,7 +1458,7 @@ def qualify_hardware(config: BatchConfig, batch_id: str) -> dict[str, Any]:
     def body(work: Path, status: BatchStatus) -> dict[str, Any]:
         wait_for_ready(config.root("incoming_root") / batch_id, config.input_wait_seconds, config.poll_seconds)
         status.transition("VALIDATING_INPUT")
-        manifest = _validate_input(config, batch_id, verify_checksums=False)
+        manifest = _validate_input(config, batch_id)
         status.transition("LOADING_PREPARED_DATA", input_fingerprint=manifest.fingerprint)
         prepared = load_prepared_dataset(config, manifest)
         data_root = prepared.artifact_root

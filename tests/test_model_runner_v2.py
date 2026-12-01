@@ -6,10 +6,20 @@ import torch
 
 from recsys_vnpt.model_runner import (
     TrainingConfig,
+    _device,
     load_v2_checkpoint,
     predict,
     train_model,
 )
+
+
+def test_shared_device_setting_requires_cuda_when_explicit(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+
+    assert _device("auto").type == "cpu"
+    assert _device("cpu").type == "cpu"
+    with pytest.raises(RuntimeError, match="CUDA was requested"):
+        _device("cuda")
 
 
 def _model_frame(rows: int) -> pd.DataFrame:

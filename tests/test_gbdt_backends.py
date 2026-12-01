@@ -52,14 +52,25 @@ def test_xgboost_training_is_deterministic():
     assert np.array_equal(first.predict(x), second.predict(x))
 
 
-def test_a_gpu_request_without_a_gpu_fails_training_but_serving_falls_back(monkeypatch):
-    x, y, weights = _data()
-    fitted = gbdt.make_head("xgboost", "auto", [True, False, False, False], **HEAD).fit(x, y, weights)
+def test_a_gpu_request_without_a_gpu_fails_training_and_serving(monkeypatch):
     monkeypatch.setattr(gbdt, "cuda_available", lambda: False)
     with pytest.raises(RuntimeError, match="no CUDA GPU"):
-        gbdt.make_head("xgboost", "cuda", [True, False, False, False], **HEAD).fit(x, y, weights)
-    fitted.device = "cuda"
-    assert np.isfinite(fitted.predict(x)).all()
+        gbdt.resolve_device("cuda", strict=True)
+
+    class DummyModel:
+        def set_params(self, **_kwargs):
+            return self
+
+        def get_booster(self):
+            return self
+
+        def num_boosted_rounds(self):
+            return 1
+
+    fitted = gbdt.XGBoostHead([True], "cuda", **HEAD)
+    fitted.model = DummyModel()
+    with pytest.raises(RuntimeError, match="no CUDA GPU"):
+        fitted.predict(np.zeros((1, 1), dtype=np.float32))
     assert gbdt.resolve_device("auto", strict=True) == "cpu"
 
 

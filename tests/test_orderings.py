@@ -67,6 +67,24 @@ def test_profile_scope_drops_the_rule_offset_and_ranks_across_rules():
     assert profile[3] == profile[:4].max()
 
 
+def test_load_fcn_uses_requested_device(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import recsys_vnpt.model_runner as model_runner
+
+    seen = []
+    monkeypatch.setattr(
+        model_runner,
+        "load_v2_checkpoint",
+        lambda checkpoint, contract, *, device: seen.append(device)
+        or (object(), SimpleNamespace(model_family="fcn_official"), {}),
+    )
+
+    loaded = orderings.load_fcn(tmp_path, "fcn_official", device="cuda")
+
+    assert seen == ["cuda"]
+    assert loaded.device == "cuda"
+
+
 def _fake_fcn(monkeypatch, scores):
     class Contract:
         categorical_features = {"profile_id": type("V", (), {"vocabulary": ["p1"]})()}

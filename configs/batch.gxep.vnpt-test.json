@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "domain": "all",
+  "incoming_root": "data",
+  "work_root": "data/gxep_batch/vnpt_test/work",
+  "delivery_root": "data/gxep_batch/vnpt_test/delivery",
+  "model_registry": "data/gxep_batch/vnpt_test/model_registry",
+  "combination": "GxEp",
+  "time_train": 560,
+  "time_valid": 240,
+  "time_test": 240,
+  "verify_input_hashes": false,
+  "input_wait_seconds": 0,
+  "poll_seconds": 5,
+  "min_free_bytes": 107374182400,
+  "include_behavior": false,
+  "num_shards": 16,
+  "workers": 1,
+  "device": "auto",
+  "inference_history_days": 30,
+  "fcn_epochs": 2,
+  "gate_evaluation_profiles": 5000
+}

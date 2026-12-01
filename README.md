@@ -42,7 +42,10 @@ tạo file; **retrain** chạy 48 giờ một lần để làm mới mô hình, 
 
 ## Chạy thử trong năm phút
 
-Chỉ dùng dữ liệu giả lập, không đụng đến dữ liệu khách hàng. Yêu cầu Python 3.10+.
+Đóng gói Batch CLI thành image Docker và chạy bằng Compose: xem
+[`DOCKER_CLI.md`](DOCKER_CLI.md).
+
+Chỉ dùng dữ liệu giả lập, không đụng đến dữ liệu khách hàng. Yêu cầu Python 3.13+.
 
 ```bash
 pip install -r requirements.txt
@@ -50,7 +53,7 @@ pip install -r requirements.txt
 # batch.json: bốn thư mục làm việc
 echo '{"incoming_root": "/tmp/recsys/incoming", "work_root": "/tmp/recsys/work",
        "delivery_root": "/tmp/recsys/delivery", "model_registry": "/tmp/recsys/registry",
-       "min_free_bytes": 0, "input_wait_seconds": 0}' > batch.json
+       "min_free_bytes": 0, "input_wait_seconds": 0, "device": "cpu"}' > batch.json
 
 python -m recsys_vnpt.smoke_fixture --incoming-root /tmp/recsys/incoming --batch-id smoke-1
 python -m recsys_vnpt.batch_cli run-retrain   --config batch.json --batch-id smoke-1

@@ -24,7 +24,8 @@
   "rule_scorer_fusion_weight": 1.25,
   "content_scorer_fusion_weight": 5.0,
   "gbdt_backend": "xgboost",
-  "gbdt_device": "auto",
+  "device": "auto",
+  "inference_history_days": 30,
   "scoring_preset": "GxGp",
   "content_rank_scope": "profile",
   "content_fusion_weights": {

@@ -33,7 +33,7 @@ from recsys_vnpt.canonical import (
     source_timestamp,
     write_partitioned_interactions,
 )
-from recsys_vnpt.data_sources import load_user_metadata, resolve_user_metadata_path
+from recsys_vnpt.data_sources import detect_data_format, load_user_metadata, resolve_user_metadata_path
 from recsys_vnpt.engagement import (
     DEFAULT_SESSION_GAP_MINUTES,
     DEFAULT_TARGET_VERSION,
@@ -74,7 +74,65 @@ def _json_frame(path: Path) -> pd.DataFrame:
     raise ValueError(f"Unsupported JSON root in {path}: {type(payload).__name__}")
 
 
+def _reader_snapshot_timestamp(filename_date: Any, source_partition: Any) -> pd.Timestamp:
+    value = None if filename_date is None or pd.isna(filename_date) else str(filename_date).strip()
+    if value:
+        if len(value) == 8 and value.isdigit():
+            timestamp = pd.to_datetime(value, format="%Y%m%d", errors="coerce")
+        else:
+            timestamp = pd.to_datetime(value, errors="coerce")
+        if pd.notna(timestamp):
+            return pd.Timestamp(timestamp)
+    partition = "" if source_partition is None or pd.isna(source_partition) else str(source_partition)
+    if partition.startswith("data_date="):
+        timestamp = pd.to_datetime(partition.split("=", 1)[1], format="%Y%m%d", errors="coerce")
+        if pd.notna(timestamp):
+            return pd.Timestamp(timestamp)
+    raise ValueError("VNPT content rows need filename_date or a data_date partition")
+
+
+def _vnpt_content_sources(project_root: Path, domain: str) -> tuple[list[ContentSnapshot], pd.DataFrame, list[dict[str, str]]]:
+    from recsys_vnpt.vnpt_reader import read_content_table
+
+    source = source_root(project_root)
+    snapshots: list[ContentSnapshot] = []
+    family_tables = (
+        ("vmp_content_movie_info_updated", "movie"),
+        ("vmp_content_music_info_updated", "music"),
+        # Phase 2 maps legacy content_clip_2 into VNPT's VOD table.
+        ("vmp_content_vod_info_updated", "clip"),
+    )
+    for table, family in family_tables:
+        if domain != "all" and family != domain:
+            continue
+        for chunk in read_content_table(source, table):
+            frame = chunk.copy()
+            source_files = frame["source_file"].astype("string") if "source_file" in frame else pd.Series(table, index=frame.index, dtype="string")
+            partitions = frame["source_partition"] if "source_partition" in frame else pd.Series(pd.NA, index=frame.index)
+            frame = frame.drop(columns=["source_file", "source_partition"], errors="ignore")
+            filename_dates = frame["filename_date"] if "filename_date" in frame else pd.Series(pd.NA, index=frame.index)
+            frame["_reader_timestamp"] = [
+                _reader_snapshot_timestamp(filename_date, partition)
+                for filename_date, partition in zip(filename_dates, partitions)
+            ]
+            frame["_reader_source"] = source_files
+            for (source_file, timestamp), rows in frame.groupby(
+                ["_reader_source", "_reader_timestamp"], sort=False, dropna=False
+            ):
+                content = rows.drop(columns=["_reader_source", "_reader_timestamp", "filename_date"], errors="ignore").copy()
+                content["content_family"] = family
+                if "vod_code" in content and "VOD_CODE" not in content:
+                    content["VOD_CODE"] = content["vod_code"]
+                if "movie_cate_name" in content and "content_category_name" not in content:
+                    content["content_category_name"] = content["movie_cate_name"]
+                snapshots.append(ContentSnapshot(str(source_file), pd.Timestamp(timestamp), content))
+    tombstones = pd.DataFrame(columns=["content_id"])
+    return snapshots, tombstones, []
+
+
 def _content_sources(project_root: Path, domain: str) -> tuple[list[ContentSnapshot], pd.DataFrame, list[dict[str, str]]]:
+    if detect_data_format(source_root(project_root)) == "vnpt":
+        return _vnpt_content_sources(project_root, domain)
     root = source_artifact_path("mytv_vmp_content", project_root=project_root)
     snapshots: list[ContentSnapshot] = []
     tombstones: list[pd.DataFrame] = []
@@ -130,6 +188,61 @@ def _latest_json(directory: Path, name: str) -> Path:
     return paths[-1]
 
 
+def _latest_vnpt_partition(root: Path, table: str, reader) -> pd.DataFrame:
+    latest: str | None = None
+    latest_chunks: list[pd.DataFrame] = []
+    for chunk in reader(root):
+        if chunk.empty:
+            continue
+        if "source_partition" not in chunk:
+            raise ValueError(f"VNPT reader did not return source_partition for {table}")
+        partitions = chunk["source_partition"].dropna().astype(str)
+        if partitions.empty:
+            continue
+        chunk_latest = partitions.max()
+        if latest is None or chunk_latest > latest:
+            latest = chunk_latest
+            latest_chunks = [chunk.loc[chunk["source_partition"].astype("string").eq(latest)]]
+        elif chunk_latest == latest:
+            latest_chunks.append(chunk.loc[chunk["source_partition"].astype("string").eq(latest)])
+    if not latest_chunks or latest is None:
+        raise FileNotFoundError(f"No rows for VNPT table {table} under {root}")
+    frame = pd.concat(latest_chunks, ignore_index=True, sort=False)
+    return frame.drop(
+        columns=["source_file", "source_partition"], errors="ignore"
+    ).reset_index(drop=True)
+
+
+def _vnpt_table_files(root: Path, table: str) -> list[Path]:
+    folder = root / table
+    if not folder.is_dir():
+        return []
+    return sorted(
+        path for path in folder.rglob("*")
+        if path.is_file() and path.suffix.lower() in {".deflate", ".parquet"}
+    )
+
+
+def _load_tags_content_tags_rules(project_root: Path, source_format: str) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    if source_format == "legacy":
+        tags_path = _latest_json(source_artifact_path("tags", project_root=project_root), "TAG.json")
+        content_tags_path = _latest_json(source_artifact_path("content_tags", project_root=project_root), "CONTENT_TO_TAG.json")
+        return (
+            _json_frame(tags_path),
+            _json_frame(content_tags_path),
+            pd.read_parquet(rule_info_path(project_root)),
+        )
+
+    from recsys_vnpt.vnpt_reader import read_content_tags, read_rules, read_tags
+
+    root = source_root(project_root)
+    return (
+        _latest_vnpt_partition(root, "tag_definitions", read_tags),
+        _latest_vnpt_partition(root, "content_tags", read_content_tags),
+        _latest_vnpt_partition(root, "recommend_rule_full_info", read_rules),
+    )
+
+
 def _parquet_columns(path: Path) -> list[str]:
     try:
         import pyarrow.parquet as pq
@@ -181,6 +294,31 @@ def _iter_duration_chunks(
         "date_time",
     ]
     remaining = max_rows
+    source_base = source_root(project_root)
+    if detect_data_format(source_base) == "vnpt":
+        from recsys_vnpt.vnpt_reader import read_watch_history
+
+        found = False
+        for chunk in read_watch_history(source_base, chunk_size=500_000):
+            if remaining is not None and remaining <= 0:
+                break
+            if remaining is not None:
+                chunk = chunk.head(remaining)
+                remaining -= len(chunk)
+            if chunk.empty:
+                continue
+            found = True
+            source_name = str(chunk["source_file"].iloc[0]) if "source_file" in chunk else "watch_history_v2"
+            _notify_progress(progress_callback, "duration_chunk", file=source_name, rows=len(chunk), chunk_rows=len(chunk), format="vnpt")
+            canonical = chunk.drop(columns=["source_file", "source_partition"], errors="ignore")
+            yield _normalize_duration_chunk(
+                canonical,
+                require_precise_create_date=require_precise_create_date,
+            )
+        if not found:
+            raise FileNotFoundError(f"No watch history rows under VNPT source: {source_base}")
+        return
+
     duration_root = source_artifact_path("duration", project_root=project_root)
     found = False
     for path in sorted(duration_root.glob("*.csv")):
@@ -552,6 +690,7 @@ def _read_canonical_interactions(
     columns: list[str] | None = None,
     data_end_at: str | pd.Timestamp | None = None,
     progress_callback=None,
+    data_start_at: str | pd.Timestamp | None = None,
 ) -> pd.DataFrame:
     """Read a canonical file/dataset with lazy catalog filtering for full runs."""
     if data_end_at is None:
@@ -560,18 +699,50 @@ def _read_canonical_interactions(
     if data_end_at is not None:
         cutoff = normalize_data_end_at(data_end_at)
         assert cutoff is not None
+        lower = normalize_data_end_at(data_start_at) if data_start_at is not None else None
         partitions = path.parent / "interactions_by_date"
-        if not partitions.is_dir():
-            raise FileNotFoundError(
-                f"Manual data_end_at requires interaction partitions at {partitions}; rerun Prepare Data"
+        if any(partitions.glob("event_date=*/part-*.parquet")):
+            return read_partitioned_interactions_until(
+                partitions,
+                cutoff,
+                start=lower,
+                content_ids=content_ids,
+                columns=columns,
+                progress_callback=progress_callback,
             )
-        return read_partitioned_interactions_until(
-            partitions,
-            cutoff,
-            content_ids=content_ids,
-            columns=columns,
-            progress_callback=progress_callback,
+        if not path.exists():
+            raise FileNotFoundError(f"Missing canonical interactions at {path}")
+        import polars as pl
+
+        scan = pl.scan_parquet(str(path / "*.parquet") if path.is_dir() else str(path))
+        available = set(scan.collect_schema().names())
+        if "create_date" not in available:
+            raise ValueError(f"canonical interactions at {path} are missing create_date")
+        scan = scan.filter(pl.col("create_date") <= pl.lit(cutoff.to_pydatetime()))
+        if lower is not None:
+            scan = scan.filter(pl.col("create_date") > pl.lit(lower.to_pydatetime()))
+        if content_ids is not None and "content_id" in available:
+            scan = scan.filter(
+                pl.col("content_id").cast(pl.String).is_in(sorted(map(str, content_ids)))
+            )
+        selected = (
+            [column for column in columns if column in available]
+            if columns is not None else sorted(available)
         )
+        frame = scan.select(selected).collect(engine="streaming").to_pandas()
+        if "create_date" in frame:
+            frame["create_date"] = pd.to_datetime(frame["create_date"], errors="coerce")
+        if progress_callback:
+            progress_callback(
+                "interaction_parquet_read",
+                source=str(path),
+                start=lower.isoformat() if lower is not None else None,
+                cutoff=cutoff.isoformat(),
+                rows_read=len(frame),
+            )
+        return frame.reset_index(drop=True)
+    if data_start_at is not None:
+        raise ValueError("data_start_at requires data_end_at")
     if not path.exists():
         raise FileNotFoundError(f"Missing canonical interactions at {path}")
     if path.is_dir():
@@ -723,40 +894,70 @@ def prepare_canonical_project(
     if session_gap_minutes < 1:
         raise ValueError("session_gap_minutes must be positive")
     root = Path(project_root).resolve()
+    source_base = source_root(root)
+    source_format = detect_data_format(source_base)
+    if source_format == "vnpt" and include_behavior:
+        raise ValueError(
+            "screen_behavior is not integrated for VNPT batches; set include_behavior=false"
+        )
     output = data_artifact_path("canonical", domain, project_root=root)
     output.mkdir(parents=True, exist_ok=True)
     paths = _canonical_output_paths(output)
     skipped: list[dict[str, str]] = []
 
-    content_root = source_artifact_path("mytv_vmp_content", project_root=root)
-    source_groups = {
-        "user": [resolve_user_metadata_path(root)],
-        "interaction": list(source_artifact_path("duration", project_root=root).glob("*.csv"))
-        + list(source_artifact_path("duration", project_root=root).glob("*.parquet")),
-        "content": [path for path in content_root.rglob("*.json") if "overall_content" not in path.parts],
-        "tag": list(source_artifact_path("tags", project_root=root).rglob("TAG.json"))
-        + list(source_artifact_path("content_tags", project_root=root).rglob("CONTENT_TO_TAG.json")),
-        "rule": [rule_info_path(root)],
-    }
-    if include_behavior:
+    if source_format == "legacy":
+        content_root = source_artifact_path("mytv_vmp_content", project_root=root)
+        source_groups = {
+            "user": [resolve_user_metadata_path(root)],
+            "interaction": list(source_artifact_path("duration", project_root=root).glob("*.csv"))
+            + list(source_artifact_path("duration", project_root=root).glob("*.parquet")),
+            "content": [path for path in content_root.rglob("*.json") if "overall_content" not in path.parts],
+            "tag": list(source_artifact_path("tags", project_root=root).rglob("TAG.json"))
+            + list(source_artifact_path("content_tags", project_root=root).rglob("CONTENT_TO_TAG.json")),
+            "rule": [rule_info_path(root)],
+        }
+    else:
+        source_groups = {
+            "user": _vnpt_table_files(source_base, "it_customer_info"),
+            "interaction": _vnpt_table_files(source_base, "watch_history_v2"),
+            "content": [
+                path
+                for table in (
+                    "vmp_content_movie_info_updated",
+                    "vmp_content_music_info_updated",
+                    "vmp_content_vod_info_updated",
+                )
+                for path in _vnpt_table_files(source_base, table)
+            ],
+            "tag": [
+                path
+                for table in ("tag_definitions", "content_tags")
+                for path in _vnpt_table_files(source_base, table)
+            ],
+            "rule": _vnpt_table_files(source_base, "recommend_rule_full_info"),
+        }
+    if include_behavior and source_format == "legacy":
         source_groups["behavior"] = list(source_artifact_path("behavior", project_root=root).glob("*.csv"))
     artifacts = [
         artifact
         for role, source_paths in source_groups.items()
         for artifact in build_source_artifacts(source_paths, role, root=root, full_hash=full_source_hash)
     ]
+    cache_parameters = {
+        "domain": domain,
+        "max_interaction_rows": max_interaction_rows,
+        "max_behavior_rows": max_behavior_rows,
+        "include_behavior": include_behavior,
+        "target_version": target_version,
+        "session_gap_minutes": session_gap_minutes,
+        "require_precise_create_date": require_precise_create_date,
+    }
+    if source_format == "vnpt":
+        cache_parameters["source_format"] = "vnpt"
     fingerprint = cache_fingerprint(
         manifest_fingerprint(artifacts),
-        {
-            "domain": domain,
-            "max_interaction_rows": max_interaction_rows,
-            "max_behavior_rows": max_behavior_rows,
-            "include_behavior": include_behavior,
-            "target_version": target_version,
-            "session_gap_minutes": session_gap_minutes,
-            "require_precise_create_date": require_precise_create_date,
-        },
-        schema_version=12,
+        cache_parameters,
+        schema_version=13 if source_format == "vnpt" else 12,
     )
     cache_path = output / "cache_metadata.json"
     behavior_cache_ready = (
@@ -765,12 +966,16 @@ def prepare_canonical_project(
     playback_partitions_ready = any(
         (output / "playback_events_by_date").glob("event_date=*/part-*.parquet")
     )
+    interaction_partitions_ready = any(
+        (output / "interactions_by_date").glob("event_date=*/part-*.parquet")
+    )
     if (
         not force
         and cache_is_current(cache_path, fingerprint)
         and all(path.exists() for path in paths.values())
         and behavior_cache_ready
         and playback_partitions_ready
+        and interaction_partitions_ready
     ):
         _notify_progress(progress_callback, "canonical_cache", status="reused", fingerprint=fingerprint)
         data_metrics = json.loads((output / "data_metrics.json").read_text(encoding="utf-8"))
@@ -932,10 +1137,7 @@ def prepare_canonical_project(
         skipped.extend(content_result.quarantine.to_dict("records"))
 
     _notify_progress(progress_callback, "canonical_stage", stage="tags_and_catalog", status="started")
-    tag_path = _latest_json(source_artifact_path("tags", project_root=root), "TAG.json")
-    content_tag_path = _latest_json(source_artifact_path("content_tags", project_root=root), "CONTENT_TO_TAG.json")
-    tags = _json_frame(tag_path)
-    content_tags_raw = _json_frame(content_tag_path)
+    tags, content_tags_raw, rules = _load_tags_content_tags_rules(root, source_format)
     content_tags = canonicalize_content_tags(content_tags_raw, tags)
     tag_names = content_tags.groupby("content_id")["tag_name"].agg(lambda values: ", ".join(sorted(set(map(str, values))))).rename("canonical_tag_names")
     contents = content_result.frame.copy()
@@ -956,7 +1158,6 @@ def prepare_canonical_project(
     content_tags.to_parquet(content_tags_path, index=False)
 
     _notify_progress(progress_callback, "canonical_stage", stage="rule_membership", status="started")
-    rules = pd.read_parquet(rule_info_path(root))
     membership = build_rule_membership_from_ids(content_tags, rules)
     membership = membership[membership["content_id"].astype(str).isin(set(contents["content_id"].astype(str)))]
     membership_path = paths["membership"]
@@ -1078,6 +1279,7 @@ def prepare_canonical_project(
     source_fingerprint = manifest_fingerprint(artifacts)
     data_metrics = {
         **content_result.metrics,
+        "source_format": source_format,
         **mapping_metrics,
         **member_mapping_metrics,
         "profiles_with_username_case_variants": len(case_variant_profiles),

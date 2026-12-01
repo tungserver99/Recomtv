@@ -1,0 +1,27 @@
+services:
+  cli:
+    image: ${MYTV_IMAGE:-mytv-recsys:latest}
+    build:
+      context: .
+      dockerfile: Dockerfile
+    working_dir: /app
+    entrypoint: ["python", "-m", "recsys_vnpt.docker_cli"]
+    environment:
+      PYTHONUNBUFFERED: "1"
+    volumes:
+      - type: bind
+        source: ${MYTV_RAW_DIR:?Set MYTV_RAW_DIR}
+        target: /app/data/data
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${MYTV_RUNTIME_DIR:?Set MYTV_RUNTIME_DIR}
+        target: /app/data/gxep_batch
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${MYTV_CONFIG_FILE:?Set MYTV_CONFIG_FILE}
+        target: /app/config/batch.json
+        read_only: true
+        bind:
+          create_host_path: false

@@ -203,6 +203,7 @@ class FcnModel:
     family: str
     model: Any
     contract: Any
+    device: str = "auto"
 
     @property
     def profiles(self) -> set[str]:
@@ -210,21 +211,23 @@ class FcnModel:
         return set(map(str, self.contract.categorical_features["profile_id"].vocabulary))
 
 
-def load_fcn(directory: str | Path, family: str) -> FcnModel:
+def load_fcn(directory: str | Path, family: str, device: str = "auto") -> FcnModel:
     from recsys_vnpt.model_runner import load_v2_checkpoint
 
     directory = Path(directory)
     model, contract, _ = load_v2_checkpoint(
-        directory / "best_model_v2.pth", directory / "feature_contract_v2.json"
+        directory / "best_model_v2.pth", directory / "feature_contract_v2.json", device=device
     )
     if contract.model_family != family:
         raise ValueError(f"{directory} holds {contract.model_family}, expected {family}")
-    return FcnModel(family, model, contract)
+    return FcnModel(family, model, contract, device)
 
 
-def load_fcn_models(root: str | Path, families: tuple[str, ...]) -> dict[str, FcnModel]:
+def load_fcn_models(
+    root: str | Path, families: tuple[str, ...], device: str = "auto"
+) -> dict[str, FcnModel]:
     """``root/<family>/`` for each family, the layout `pipeline_cli train` writes."""
-    return {family: load_fcn(Path(root) / family, family) for family in families}
+    return {family: load_fcn(Path(root) / family, family, device) for family in families}
 
 
 def fit_fcn(
@@ -236,6 +239,7 @@ def fit_fcn(
     schedule_epochs: int = 30,
     seed: int = 42,
     batch_size: int = 4096,
+    device: str = "auto",
 ) -> dict[str, Any]:
     """Fit on train_1..3 plus validation, the windows the GBDT scorers serve
     from, for a fixed number of epochs and keep the last one.
@@ -271,6 +275,7 @@ def fit_fcn(
         domain,
         output_dir,
         config,
+        device=device,
         # Every epoch "improves", so the last one is the one kept.
         validation_selector=lambda model, contract: (float(next(calls)), {}),
     )
@@ -355,7 +360,7 @@ def score_fcn(
         for output in outputs:
             scores[output][positions] = predict(
                 fcn.model, fcn.contract, features, fcn.family,
-                batch_size=batch_size, output_key=output, prepared=prepared,
+                batch_size=batch_size, device=fcn.device, output_key=output, prepared=prepared,
             )
     return scores
 

@@ -17,6 +17,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
 from recsys_vnpt.gbdt import GBDT_BACKENDS, GBDT_DEVICES
+from recsys_vnpt.data_sources import detect_data_format_from_names
 from recsys_vnpt.orderings import OrderingConfig, expand_combination
 from recsys_vnpt.rule_assembly import PAGE_DEDUP_POLICIES, RuleAssemblyConfig
 from recsys_vnpt.runtime import atomic_write_text
@@ -24,7 +25,7 @@ from recsys_vnpt.source_manifest import sha256_file, stable_hash
 
 
 READY_FILE = "_READY.json"
-READY_SCHEMA_VERSION = 2
+READY_SCHEMA_VERSION = 3
 LEGACY_READY_SCHEMA_VERSION = 1
 CONFIG_SCHEMA_VERSION = 1
 
@@ -76,7 +77,7 @@ class BatchError(RuntimeError):
 
 @dataclass(frozen=True)
 class BatchConfig:
-    """One deployment's static configuration; the batch id comes per run."""
+    """One deployment's static configuration and optional Docker CLI batch default."""
 
     incoming_root: str
     work_root: str
@@ -91,6 +92,9 @@ class BatchConfig:
     poll_seconds: int = 30
     min_free_bytes: int = 10 * 1024**3
     include_behavior: bool = False
+    # Content hashing is the strict default for existing deployments. Set to
+    # false when input storage is trusted and metadata validation is preferred.
+    verify_input_hashes: bool = True
     num_shards: int = 16
     workers: int = 1
     shard_retries: int = 1
@@ -109,7 +113,9 @@ class BatchConfig:
     content_fcn_family: str = "fcn_official"
     routed_fallback: str = "learned_rrf"
     gbdt_backend: str = "xgboost"
-    gbdt_device: str = "auto"
+    # ``device`` controls every GPU-capable model component. ``gbdt_device``
+    # remains as a legacy alias for older JSON configs.
+    gbdt_device: str | None = None
     fcn_epochs: int = 2
     fcn_schedule_epochs: int = 30
     contents_per_rule_max: int = 30
@@ -125,6 +131,9 @@ class BatchConfig:
     sla_seconds: int = 6 * 3600
     qualification_workloads: tuple[int, ...] = (10_000, 100_000, 500_000, 1_000_000, 2_000_000)
     qualification_repetitions: int = 2
+    default_batch_id: str = "data"
+    device: str | None = None
+    inference_history_days: int | None = None
 
     def __post_init__(self) -> None:
         problems = []
@@ -132,6 +141,18 @@ class BatchConfig:
             problems.append(f"schema_version must be {CONFIG_SCHEMA_VERSION}")
         if self.domain not in {"all", "clip", "movie", "music"}:
             problems.append("domain must be all, clip, movie or music")
+        if not isinstance(self.default_batch_id, str) or not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9._+-]{0,127}", self.default_batch_id
+        ):
+            problems.append("default_batch_id must use letters, digits, . _ + - and start with a letter or digit")
+        if not isinstance(self.verify_input_hashes, bool):
+            problems.append("verify_input_hashes must be a boolean")
+        if self.inference_history_days is not None and (
+            isinstance(self.inference_history_days, bool)
+            or not isinstance(self.inference_history_days, int)
+            or self.inference_history_days <= 0
+        ):
+            problems.append("inference_history_days must be a positive integer or null")
         for name in ("time_train", "time_valid", "time_test"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
@@ -160,7 +181,9 @@ class BatchConfig:
             problems.append("fcn_epochs must be within 1..fcn_schedule_epochs")
         if self.gbdt_backend not in GBDT_BACKENDS:
             problems.append(f"gbdt_backend must be one of {GBDT_BACKENDS}")
-        if self.gbdt_device not in GBDT_DEVICES:
+        if self.device is not None and self.device not in GBDT_DEVICES:
+            problems.append(f"device must be one of {GBDT_DEVICES}")
+        if self.gbdt_device is not None and self.gbdt_device not in GBDT_DEVICES:
             problems.append(f"gbdt_device must be one of {GBDT_DEVICES}")
         if not 0 <= self.gate_max_regression < 1:
             problems.append("gate_max_regression must be within [0, 1)")
@@ -194,6 +217,15 @@ class BatchConfig:
         return self.ordering.needs_models
 
     @property
+    def execution_device(self) -> str:
+        """Shared device, preferring the new setting over the legacy GBDT alias.
+
+        New configs default to CUDA. Legacy configs with an explicit
+        ``gbdt_device`` keep that selection until they add ``device``.
+        """
+        return self.device or self.gbdt_device or "cuda"
+
+    @property
     def assembly(self) -> RuleAssemblyConfig:
         return RuleAssemblyConfig(
             contents_per_rule_max=self.contents_per_rule_max,
@@ -209,7 +241,8 @@ class BatchConfig:
             "time_train", "time_valid", "time_test",
             "input_wait_seconds", "poll_seconds", "min_free_bytes", "workers", "shard_retries",
             "num_shards", "gate_max_regression", "gate_evaluation_profiles", "sla_seconds",
-            "qualification_workloads", "qualification_repetitions",
+            "qualification_workloads", "qualification_repetitions", "verify_input_hashes",
+            "default_batch_id",
         }
         return stable_hash({k: v for k, v in asdict(self).items() if k not in operational})
 
@@ -256,11 +289,25 @@ class ReadyManifest:
     batch_started_at: datetime
     created_at: datetime
     files: tuple[dict[str, Any], ...] = field(default_factory=tuple)
+    fingerprint_mode: str = "content_sha256"
+    source_format: str = "legacy"
 
     @property
     def fingerprint(self) -> str:
-        """Identity of the input content, independent of its batch id."""
-        return stable_hash(sorted((row["path"], row["sha256"]) for row in self.files))
+        """Stable input identity, explicitly distinguishing metadata from content hashes."""
+        if self.fingerprint_mode == "content_sha256":
+            # Keep the historical digest format so existing prepared caches remain reusable.
+            files = sorted((row["path"], row["sha256"]) for row in self.files)
+            if self.source_format == "legacy":
+                return stable_hash(files)
+            return stable_hash({"source_format": self.source_format, "files": files})
+        payload = {
+            "fingerprint_mode": self.fingerprint_mode,
+            "files": sorted((row["path"], row["size_bytes"], row["modified_ns"]) for row in self.files),
+        }
+        if self.source_format != "legacy":
+            payload["source_format"] = self.source_format
+        return stable_hash(payload)
 
 
 def _aware(value: Any, name: str) -> datetime:
@@ -308,8 +355,17 @@ def load_and_validate_ready(
     except (OSError, json.JSONDecodeError) as error:
         raise BatchError("INPUT_INTEGRITY", f"unreadable {ready_path}: {error}") from error
     schema_version = raw.get("schema_version")
-    if schema_version not in {LEGACY_READY_SCHEMA_VERSION, READY_SCHEMA_VERSION}:
+    if schema_version not in {LEGACY_READY_SCHEMA_VERSION, 2, READY_SCHEMA_VERSION}:
         raise BatchError("INPUT_INTEGRITY", f"unsupported ready schema: {raw.get('schema_version')}")
+    fingerprint_mode = raw.get("fingerprint_mode", "content_sha256")
+    if fingerprint_mode not in {"content_sha256", "metadata_path_size_mtime_v1"}:
+        raise BatchError("INPUT_INTEGRITY", f"unsupported fingerprint mode: {fingerprint_mode!r}")
+    if verify_checksums and fingerprint_mode != "content_sha256":
+        raise BatchError(
+            "INPUT_INTEGRITY",
+            "READY manifest uses a metadata fingerprint and cannot verify content SHA-256; "
+            "rerun make-ready with verify_input_hashes=true",
+        )
     if raw.get("batch_id") != batch_id or batch_dir.name != batch_id:
         raise BatchError(
             "INPUT_INTEGRITY",
@@ -344,14 +400,23 @@ def load_and_validate_ready(
             raise BatchError("INPUT_INTEGRITY", f"listed file is missing: {relative}") from error
         if root not in resolved.parents:
             raise BatchError("INPUT_INTEGRITY", f"path escapes the batch: {relative}")
-        digest = str(entry.get("sha256", ""))
-        if re.fullmatch(r"[0-9a-f]{64}", digest) is None:
-            raise BatchError("INPUT_INTEGRITY", f"invalid sha256 for {relative}")
-        if resolved.stat().st_size != entry.get("size_bytes"):
+        stat = resolved.stat()
+        if stat.st_size != entry.get("size_bytes"):
             raise BatchError("INPUT_INTEGRITY", f"size mismatch: {relative}")
-        if verify_checksums and sha256_file(resolved) != digest:
-            raise BatchError("INPUT_INTEGRITY", f"checksum mismatch: {relative}")
-        files.append({"path": relative, "size_bytes": entry["size_bytes"], "sha256": digest})
+        if fingerprint_mode == "content_sha256":
+            digest = str(entry.get("sha256", ""))
+            if re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+                raise BatchError("INPUT_INTEGRITY", f"invalid sha256 for {relative}")
+            if verify_checksums and sha256_file(resolved) != digest:
+                raise BatchError("INPUT_INTEGRITY", f"checksum mismatch: {relative}")
+            files.append({"path": relative, "size_bytes": entry["size_bytes"], "sha256": digest})
+        else:
+            modified_ns = entry.get("modified_ns")
+            if not isinstance(modified_ns, int) or isinstance(modified_ns, bool):
+                raise BatchError("INPUT_INTEGRITY", f"invalid modified_ns for {relative}")
+            if stat.st_mtime_ns != modified_ns:
+                raise BatchError("INPUT_INTEGRITY", f"mtime mismatch: {relative}")
+            files.append({"path": relative, "size_bytes": entry["size_bytes"], "modified_ns": modified_ns})
 
     unlisted = sorted(_listed_files(batch_dir) - seen)
     if unlisted:
@@ -360,14 +425,23 @@ def load_and_validate_ready(
             f"{len(unlisted)} files are not in the manifest, e.g. {unlisted[:3]}",
         )
     present = {Path(row["path"]).parts[0] for row in files}
-    missing = [name for name in REQUIRED_SOURCES if name not in present]
-    if missing:
-        raise BatchError("INPUT_INTEGRITY", f"required sources are missing: {missing}")
+    try:
+        source_format = detect_data_format_from_names(present)
+    except ValueError as error:
+        raise BatchError("INPUT_INTEGRITY", str(error)) from error
+    recorded_format = raw.get("source_format")
+    if recorded_format is not None and recorded_format != source_format:
+        raise BatchError(
+            "INPUT_INTEGRITY",
+            f"READY source_format={recorded_format!r} does not match detected format {source_format!r}",
+        )
     return ReadyManifest(
         batch_id=batch_id,
         batch_started_at=batch_started_at_from_metadata(raw),
         created_at=_aware(raw.get("created_at"), "created_at"),
         files=tuple(sorted(files, key=lambda row: row["path"])),
+        fingerprint_mode=fingerprint_mode,
+        source_format=source_format,
     )
 
 
@@ -399,8 +473,10 @@ def write_ready_manifest(
     batch_dir: str | Path,
     batch_id: str | None = None,
     batch_started_at: datetime | None = None,
+    *,
+    verify_input_hashes: bool = True,
 ) -> Path:
-    """Hash every file of a finished batch and write ``_READY.json`` last.
+    """Commit a batch manifest using content hashes or fast file metadata.
 
     The reference implementation of the upstream side of the protocol.
     """
@@ -411,24 +487,35 @@ def write_ready_manifest(
         raise ValueError("batch_started_at must carry a timezone")
     existing = batch_dir / READY_FILE
     if existing.is_file():
-        manifest = load_and_validate_ready(batch_dir, batch_id or batch_dir.name)
+        manifest = load_and_validate_ready(
+            batch_dir, batch_id or batch_dir.name, verify_checksums=verify_input_hashes
+        )
         if batch_started_at is not None and manifest.batch_started_at != batch_started_at:
             raise BatchError("INPUT_INTEGRITY", "batch_started_at conflicts with the committed READY manifest")
         return existing
+    try:
+        source_format = detect_data_format_from_names(_listed_files(batch_dir))
+    except ValueError as error:
+        raise BatchError("INPUT_INTEGRITY", str(error)) from error
     batch_started_at = batch_started_at or datetime.now(timezone.utc)
-    files = [
-        {
-            "path": relative,
-            "size_bytes": (batch_dir / relative).stat().st_size,
-            "sha256": sha256_file(batch_dir / relative),
-        }
-        for relative in sorted(_listed_files(batch_dir))
-    ]
+    fingerprint_mode = "content_sha256" if verify_input_hashes else "metadata_path_size_mtime_v1"
+    files = []
+    for relative in sorted(_listed_files(batch_dir)):
+        path = batch_dir / relative
+        stat = path.stat()
+        entry = {"path": relative, "size_bytes": stat.st_size}
+        if verify_input_hashes:
+            entry["sha256"] = sha256_file(path)
+        else:
+            entry["modified_ns"] = stat.st_mtime_ns
+        files.append(entry)
     payload = {
         "schema_version": READY_SCHEMA_VERSION,
         "batch_id": batch_id or batch_dir.name,
         "batch_started_at": batch_started_at.isoformat(),
         "created_at": datetime.now(timezone.utc).isoformat(),
+        "fingerprint_mode": fingerprint_mode,
+        "source_format": source_format,
         "files": files,
     }
     path = batch_dir / READY_FILE
