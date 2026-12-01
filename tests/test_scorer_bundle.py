@@ -49,12 +49,14 @@ def test_bundle_round_trips_and_predicts_identically(tmp_path):
     assert loaded_content.level_maps == content.level_maps
     assert manifest["cutoff"] == "2025-01-31"
     assert manifest["bundle_id"] == bundle.name
+    assert "model_sha256" not in manifest
+    assert manifest["model_file_metadata"]["size_bytes"] == (bundle / "scorers.joblib").stat().st_size
 
 
 def test_corrupt_or_foreign_bundle_is_refused(tmp_path):
     bundle = save_bundle(tmp_path, *_models(), {})
     (bundle / "scorers.joblib").write_bytes(b"tampered")
-    with pytest.raises(BundleError, match="corrupt"):
+    with pytest.raises(BundleError, match="metadata changed"):
         load_bundle(bundle)
 
     other = save_bundle(tmp_path / "other", *_models(), {})

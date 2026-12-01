@@ -110,7 +110,7 @@ def _generation_file_path(
     output: Path,
     manifest: dict[str, Any],
     filename: str,
-) -> tuple[Path, str]:
+) -> tuple[Path, dict[str, Any]]:
     generation = str(manifest.get("generation", ""))
     entry = manifest.get("files", {}).get(filename)
     if not generation or not isinstance(entry, dict):
@@ -119,10 +119,9 @@ def _generation_file_path(
     relative = Path(str(entry.get("path", "")))
     if relative != expected_relative:
         raise ValueError(f"client output manifest has an invalid path for {filename}")
-    digest = str(entry.get("sha256", ""))
-    if len(digest) != 64:
-        raise ValueError(f"client output manifest is missing a SHA-256 for {filename}")
-    return output / relative, digest
+    if "sha256" not in entry and not {"size_bytes", "modified_ns"}.issubset(entry):
+        raise ValueError(f"client output manifest is missing file metadata for {filename}")
+    return output / relative, entry
 
 
 def read_client_output_generation(
@@ -134,12 +133,21 @@ def read_client_output_generation(
     """Read and verify the immutable generation referenced by a manifest."""
 
     output = Path(output_dir)
-    homepage_path, homepage_hash = _generation_file_path(output, manifest, homepage_name)
-    content_path, content_hash = _generation_file_path(output, manifest, rule_content_name)
+    homepage_path, homepage_entry = _generation_file_path(output, manifest, homepage_name)
+    content_path, content_entry = _generation_file_path(output, manifest, rule_content_name)
     homepage_text = homepage_path.read_text(encoding="utf-8")
     rule_content = content_path.read_text(encoding="utf-8")
-    if _sha256(homepage_text) != homepage_hash or _sha256(rule_content) != content_hash:
-        raise ValueError("client output generation hash mismatch")
+    for path, entry, payload in (
+        (homepage_path, homepage_entry, homepage_text),
+        (content_path, content_entry, rule_content),
+    ):
+        if "sha256" in entry:
+            if _sha256(payload) != entry["sha256"]:
+                raise ValueError("client output generation hash mismatch")
+        else:
+            stat = path.stat()
+            if stat.st_size != entry["size_bytes"] or stat.st_mtime_ns != entry["modified_ns"]:
+                raise ValueError(f"client output generation metadata changed: {path.name}")
     homepage = json.loads(homepage_text)
     if not isinstance(homepage, list):
         raise ValueError("client output homepage generation must be a JSON list")
@@ -181,24 +189,6 @@ def atomic_write_client_outputs(
     generation = uuid4().hex
     manifest_path = output / "client_output_manifest.json"
     generation_relative = Path("generations") / generation
-    manifest_text = json.dumps(
-        {
-            "schema_version": 1,
-            "generation": generation,
-            "files": {
-                homepage_name: {
-                    "path": str(generation_relative / homepage_name),
-                    "sha256": _sha256(homepage_text),
-                },
-                rule_content_name: {
-                    "path": str(generation_relative / rule_content_name),
-                    "sha256": _sha256(rule_content),
-                },
-            },
-        },
-        indent=2,
-        sort_keys=True,
-    )
     output.mkdir(parents=True, exist_ok=True)
     generations = output / "generations"
     generations.mkdir(exist_ok=True)
@@ -206,6 +196,23 @@ def atomic_write_client_outputs(
     generation_stage.mkdir()
     (generation_stage / homepage_name).write_text(homepage_text, encoding="utf-8")
     (generation_stage / rule_content_name).write_text(rule_content, encoding="utf-8")
+    generation_files = {}
+    for name in (homepage_name, rule_content_name):
+        stat = (generation_stage / name).stat()
+        generation_files[name] = {
+            "path": str(generation_relative / name),
+            "size_bytes": stat.st_size,
+            "modified_ns": stat.st_mtime_ns,
+        }
+    manifest_text = json.dumps(
+        {
+            "schema_version": 1,
+            "generation": generation,
+            "files": generation_files,
+        },
+        indent=2,
+        sort_keys=True,
+    )
     os.replace(generation_stage, generations / generation)
 
     for path, text in ((homepage_path, homepage_text), (content_path, rule_content)):
@@ -360,18 +367,18 @@ def commit_delivery_generation(
 ) -> dict[str, Any]:
     """Publish a fully written stage directory as an immutable generation.
 
-    Every file in ``stage`` is hashed into ``manifest.json``; the directory is
-    renamed into ``generations/`` and re-verified from disk; only then is
+    Every file in ``stage`` is recorded by metadata in ``manifest.json``; the
+    directory is renamed into ``generations/`` and re-verified from disk; only then is
     ``CURRENT.json`` replaced. That replace is the single commit point, so a
     failure anywhere before it leaves the previous delivery current.
     """
     root = Path(delivery_root)
     stage = Path(stage)
-    files = {
-        path.name: {"size_bytes": path.stat().st_size, "sha256": sha256_file(path)}
-        for path in sorted(stage.iterdir())
-        if path.is_file() and path.name != DELIVERY_MANIFEST
-    }
+    files = {}
+    for path in sorted(stage.iterdir()):
+        if path.is_file() and path.name != DELIVERY_MANIFEST:
+            stat = path.stat()
+            files[path.name] = {"size_bytes": stat.st_size, "modified_ns": stat.st_mtime_ns}
     manifest = {"schema_version": 1, "generation": generation, **metadata, "files": files}
     (stage / DELIVERY_MANIFEST).write_text(
         json.dumps(manifest, indent=2, sort_keys=True, default=str), encoding="utf-8"
@@ -385,7 +392,8 @@ def commit_delivery_generation(
             {
                 "schema_version": 1,
                 "generation": generation,
-                "manifest_sha256": sha256_file(target / DELIVERY_MANIFEST),
+                "manifest_size_bytes": (target / DELIVERY_MANIFEST).stat().st_size,
+                "manifest_modified_ns": (target / DELIVERY_MANIFEST).stat().st_mtime_ns,
             },
             indent=2,
             sort_keys=True,
@@ -395,13 +403,21 @@ def commit_delivery_generation(
 
 
 def read_delivery_generation(delivery_root: str | Path, generation: str) -> dict[str, Any]:
-    """Manifest of a committed generation, after re-hashing every file."""
+    """Manifest of a committed generation, after checking file metadata."""
     directory = Path(delivery_root) / "generations" / generation
     manifest = json.loads((directory / DELIVERY_MANIFEST).read_text(encoding="utf-8"))
     for name, entry in manifest["files"].items():
         path = directory / name
-        if not path.is_file() or sha256_file(path) != entry["sha256"]:
-            raise ValueError(f"delivery generation {generation} is corrupt: {name}")
+        if not path.is_file():
+            raise ValueError(f"delivery generation {generation} is missing: {name}")
+        if "sha256" in entry:
+            # Read previously published generations in their original format.
+            if sha256_file(path) != entry["sha256"]:
+                raise ValueError(f"delivery generation {generation} is corrupt: {name}")
+        else:
+            stat = path.stat()
+            if stat.st_size != entry.get("size_bytes") or stat.st_mtime_ns != entry.get("modified_ns"):
+                raise ValueError(f"delivery generation {generation} metadata changed: {name}")
     return {**manifest, "directory": str(directory)}
 
 
@@ -413,6 +429,11 @@ def read_current_delivery(delivery_root: str | Path) -> dict[str, Any] | None:
         return None
     current = json.loads(pointer.read_text(encoding="utf-8"))
     manifest_path = root / "generations" / current["generation"] / DELIVERY_MANIFEST
-    if sha256_file(manifest_path) != current["manifest_sha256"]:
-        raise ValueError(f"{pointer} does not match its generation manifest")
+    if "manifest_sha256" in current:
+        if sha256_file(manifest_path) != current["manifest_sha256"]:
+            raise ValueError(f"{pointer} does not match its generation manifest")
+    else:
+        stat = manifest_path.stat()
+        if stat.st_size != current.get("manifest_size_bytes") or stat.st_mtime_ns != current.get("manifest_modified_ns"):
+            raise ValueError(f"{pointer} metadata does not match its generation manifest")
     return read_delivery_generation(root, current["generation"])

@@ -185,7 +185,10 @@ def _waiting_lock(locks: Path, name: str, timeout: float, poll: float) -> Iterat
             time.sleep(poll)
     try:
         yield
-    finally:
+    except BaseException as error:
+        lock.__exit__(type(error), error, error.__traceback__)
+        raise
+    else:
         lock.__exit__(None, None, None)
 
 
@@ -198,8 +201,9 @@ def _validate_input(
     *,
     verify_checksums: bool | None = None,
 ) -> ReadyManifest:
-    if verify_checksums is None:
-        verify_checksums = config.verify_input_hashes
+    # READY manifests are validated from file metadata. The old config key is
+    # accepted for compatibility but never enables hashing raw input files.
+    verify_checksums = False
     manifest = load_and_validate_ready(
         config.root("incoming_root") / batch_id,
         batch_id,
@@ -315,9 +319,7 @@ def run_prepare_data_batch(config: BatchConfig, batch_id: str) -> dict[str, Any]
                 }
 
             full_validation_started = time.perf_counter()
-            verified_manifest = _validate_input(
-                config, batch_id, verify_checksums=config.verify_input_hashes
-            )
+            verified_manifest = _validate_input(config, batch_id, verify_checksums=False)
             if verified_manifest.fingerprint != manifest.fingerprint:
                 raise BatchError(
                     "INPUT_INTEGRITY",
@@ -329,7 +331,7 @@ def run_prepare_data_batch(config: BatchConfig, batch_id: str) -> dict[str, Any]
                 "input_validation_timing",
                 quick_seconds=full_validation_started - validation_started,
                 checksum_seconds=time.perf_counter() - full_validation_started,
-                hashes_enabled=config.verify_input_hashes,
+                hashes_enabled=False,
             )
 
             status.transition(
@@ -525,7 +527,7 @@ def _serving_context(
 
 def _verified_shard(directory: Path, identity: dict[str, Any]) -> dict[str, Any] | None:
     """A previous shard result, if it was computed for exactly this identity
-    and every file still matches its recorded hash."""
+    and every file still matches its recorded metadata."""
     success_path = directory / SHARD_SUCCESS
     if not success_path.is_file():
         return None
@@ -537,7 +539,17 @@ def _verified_shard(directory: Path, identity: dict[str, Any]) -> dict[str, Any]
         return None
     for name in PART_FILES:
         path = directory / name
-        if not path.is_file() or sha256_file(path) != success["files"].get(name):
+        if not path.is_file():
+            return None
+        recorded = success.get("files", {}).get(name)
+        if isinstance(recorded, dict):
+            stat = path.stat()
+            if stat.st_size != recorded.get("size_bytes") or stat.st_mtime_ns != recorded.get("modified_ns"):
+                return None
+        elif recorded is not None and sha256_file(path) != recorded:
+            # Compatibility with cache entries written before metadata manifests.
+            return None
+        else:
             return None
     return success
 
@@ -584,7 +596,13 @@ def _run_shard(
         "identity": identity,
         "profiles": len(profile_ids),
         "serving_cutoff": str(context.cutoff),
-        "files": {name: sha256_file(directory / name) for name in PART_FILES},
+        "files": {
+            name: {
+                "size_bytes": (directory / name).stat().st_size,
+                "modified_ns": (directory / name).stat().st_mtime_ns,
+            }
+            for name in PART_FILES
+        },
         "validation": validation.metrics,
         "seconds": time.perf_counter() - started,
     }

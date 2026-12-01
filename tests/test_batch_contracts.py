@@ -40,12 +40,12 @@ def _rewrite_ready(batch, mutate):
     (batch / "_READY.json").write_text(json.dumps(ready))
 
 
-def test_ready_manifest_round_trips_with_a_content_fingerprint(tmp_path):
+def test_ready_manifest_defaults_to_a_metadata_fingerprint(tmp_path):
     first = load_and_validate_ready(_batch(tmp_path / "x", "b1"), "b1")
     second = load_and_validate_ready(_batch(tmp_path / "y", "b2"), "b2")
     assert first.batch_started_at == BATCH_STARTED
     assert len(first.files) == 5
-    # Same bytes under another batch id is the same input.
+    # Same files under another batch id produce the same metadata identity.
     assert first.fingerprint == second.fingerprint
 
 
@@ -134,11 +134,11 @@ def test_metadata_manifest_cannot_claim_content_checksum_verification(tmp_path):
         load_and_validate_ready(batch, "b1", verify_checksums=True)
 
 
-def test_batch_config_hash_verification_defaults_to_legacy_behavior(tmp_path):
+def test_batch_config_metadata_validation_is_the_default(tmp_path):
     roots = {name: str(tmp_path) for name in ("incoming_root", "work_root", "delivery_root", "model_registry")}
     config_path = tmp_path / "config.json"
     config_path.write_text(json.dumps(roots))
-    assert load_config(config_path).verify_input_hashes is True
+    assert load_config(config_path).verify_input_hashes is False
     config_path.write_text(json.dumps({**roots, "verify_input_hashes": False}))
     assert load_config(config_path).verify_input_hashes is False
 
@@ -165,7 +165,7 @@ def test_one_model_device_defaults_to_cuda_and_overrides_legacy_gbdt_device(tmp_
 @pytest.mark.parametrize(
     "tamper, message",
     [
-        (lambda b: (b / "duration/part.csv").write_text("duration/part.csX"), "checksum"),
+        (lambda b: (b / "duration/part.csv").write_text("duration/part.csX"), "mtime mismatch"),
         (lambda b: (b / "duration/part.csv").write_text("x"), "size"),
         (lambda b: (b / "duration/extra.csv").write_text("x"), "not in the manifest"),
         (lambda b: _rewrite_ready(b, lambda r: r["files"][0].update(path="../escape")), "unsafe"),
@@ -213,6 +213,19 @@ def test_ready_manifest_uses_one_stable_start_and_separate_manifest_completion_t
     assert (batch / "_READY.json").read_bytes() == ready_before
     with pytest.raises(BatchError, match="conflicts"):
         write_ready_manifest(batch, batch_started_at=datetime(2025, 3, 4, 8, 30, tzinfo=timezone.utc))
+
+
+def test_make_ready_refreshes_metadata_when_input_changes(tmp_path):
+    batch = _batch(tmp_path)
+    first = load_and_validate_ready(batch, "b1", verify_checksums=False)
+    source = batch / "duration/part.csv"
+    source.write_text("a changed but valid input", encoding="utf-8")
+
+    write_ready_manifest(batch)
+    refreshed = load_and_validate_ready(batch, "b1", verify_checksums=False)
+
+    assert refreshed.fingerprint != first.fingerprint
+    assert refreshed.batch_started_at == first.batch_started_at
 
 
 def test_ready_manifest_generates_timezone_aware_start_when_not_supplied(tmp_path):
@@ -265,6 +278,22 @@ def test_config_rejects_unknown_keys_and_impossible_pages(tmp_path):
         BatchConfig(**roots, contents_per_rule_max=40)
     with pytest.raises(BatchError, match="CONFIG_INVALID"):
         load_config(path.with_name("missing.json"))
+
+
+def test_standard_gxep_configs_use_project_relative_roots_and_preset():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    test = load_config(root / "configs" / "gxep-test.json")
+    production = load_config(root / "configs" / "gxep-production.json")
+
+    assert test.ordering.content_ordering == "ensemble"
+    assert test.ordering.rule_ordering == "learned_rrf"
+    assert test.root("work_root") == root / "data" / "gxep_batch_test" / "work"
+    assert production.root("delivery_root") == root / "data" / "gxep_batch" / "delivery"
+    assert production.fcn_epochs == BatchConfig(
+        incoming_root="data", work_root="data", delivery_root="data", model_registry="data"
+    ).fcn_epochs
 
 
 def test_batch_errors_survive_a_process_boundary():

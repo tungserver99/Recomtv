@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "domain": "all",
+  "incoming_root": "data",
+  "work_root": "data/gxep_batch_test/work",
+  "delivery_root": "data/gxep_batch_test/delivery",
+  "model_registry": "data/gxep_batch_test/model_registry",
+  "combination": "GxEp",
+  "time_train": 720,
+  "time_valid": 240,
+  "time_test": 240,
+  "input_wait_seconds": 0,
+  "poll_seconds": 5,
+  "min_free_bytes": 0,
+  "num_shards": 16,
+  "workers": 1,
+  "fcn_epochs": 2,
+  "gate_evaluation_profiles": 500
+}

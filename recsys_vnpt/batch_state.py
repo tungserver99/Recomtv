@@ -11,7 +11,9 @@ from __future__ import annotations
 import json
 import os
 import socket
+import stat
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -166,6 +168,30 @@ class BatchLock:
         )
         return self
 
-    def __exit__(self, *_: object) -> None:
-        (self.path / "owner.json").unlink(missing_ok=True)
-        self.path.rmdir()
+    def __exit__(self, exc_type: object, *_: object) -> None:
+        try:
+            (self.path / "owner.json").unlink(missing_ok=True)
+            if os.name == "nt" and self.path.exists():
+                # Windows can mark synced directories read-only; rmdir then
+                # raises WinError 5 even though the lock is empty and owned by us.
+                self.path.chmod(self.path.stat().st_mode | stat.S_IWRITE)
+            for attempt in range(3):
+                try:
+                    self.path.rmdir()
+                    return
+                except FileNotFoundError:
+                    return
+                except PermissionError:
+                    if attempt == 2:
+                        raise
+                    time.sleep(0.05 * (attempt + 1))
+        except OSError as error:
+            if exc_type is None:
+                raise
+            # Keep the operation's original exception. A synced Windows folder
+            # can briefly reject deletion of the just-released lock directory.
+            print(
+                json.dumps({"event": "lock_cleanup_warning", "path": str(self.path), "error": str(error)}),
+                file=sys.stderr,
+                flush=True,
+            )

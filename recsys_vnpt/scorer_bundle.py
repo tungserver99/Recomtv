@@ -72,7 +72,7 @@ def save_bundle(
     """Write a new immutable bundle under ``models_root`` and return its path.
 
     ``fcn_dirs`` maps an FCN family to the directory its training wrote; the
-    checkpoint and contract are copied in and hashed with the GBDT payload."""
+    checkpoint and contract are copied in and recorded by file metadata."""
     root = Path(models_root)
     root.mkdir(parents=True, exist_ok=True)
     created = datetime.now(timezone.utc)
@@ -80,15 +80,20 @@ def save_bundle(
     stage.mkdir()
     try:
         joblib.dump({"rule": rule_model, "content": content_model}, stage / MODEL_FILE)
-        digest = sha256_file(stage / MODEL_FILE)
-        fcn: dict[str, dict[str, str]] = {}
+        model_path = stage / MODEL_FILE
+        model_stat = model_path.stat()
+        model_metadata = {"size_bytes": model_stat.st_size, "modified_ns": model_stat.st_mtime_ns}
+        fcn: dict[str, dict[str, Any]] = {}
         for family, source in sorted((fcn_dirs or {}).items()):
             target = stage / FCN_DIR / family
             target.mkdir(parents=True)
             for name in FCN_FILES:
                 shutil.copy2(Path(source) / name, target / name)
-            fcn[family] = {name: sha256_file(target / name) for name in FCN_FILES}
-        identity = stable_hash([digest, fcn]) if fcn else digest
+            fcn[family] = {}
+            for name in FCN_FILES:
+                stat = (target / name).stat()
+                fcn[family][name] = {"size_bytes": stat.st_size, "modified_ns": stat.st_mtime_ns}
+        identity = stable_hash([model_metadata, fcn])
         bundle_id = f"{created:%Y%m%dT%H%M%SZ}_{identity[:12]}"
         libraries = _library_versions()
         if fcn:
@@ -100,8 +105,8 @@ def save_bundle(
             "bundle_id": bundle_id,
             "created_at": created.isoformat(),
             "model_file": MODEL_FILE,
-            "model_sha256": digest,
-            "bundle_sha256": identity,
+            "model_file_metadata": model_metadata,
+            "bundle_identity": identity,
             "fcn": fcn,
             "libraries": libraries,
             "rule_scorer": rule_model.metrics,
@@ -137,8 +142,16 @@ def load_bundle(
     rather than trusted: tree internals are not stable across versions."""
     manifest = read_bundle_manifest(bundle)
     model_path = Path(bundle) / manifest["model_file"]
-    if not model_path.is_file() or sha256_file(model_path) != manifest["model_sha256"]:
-        raise BundleError(f"bundle payload is missing or corrupt: {model_path}")
+    if not model_path.is_file():
+        raise BundleError(f"bundle payload is missing: {model_path}")
+    expected_metadata = manifest.get("model_file_metadata")
+    if expected_metadata is not None:
+        stat = model_path.stat()
+        if stat.st_size != expected_metadata.get("size_bytes") or stat.st_mtime_ns != expected_metadata.get("modified_ns"):
+            raise BundleError(f"bundle payload metadata changed: {model_path}")
+    elif "model_sha256" in manifest and sha256_file(model_path) != manifest["model_sha256"]:
+        # Compatibility for bundles created before metadata-only manifests.
+        raise BundleError(f"bundle payload is corrupt: {model_path}")
     trained_with = manifest["libraries"].get("scikit-learn")
     if trained_with != sklearn.__version__:
         raise BundleError(
@@ -159,14 +172,14 @@ def load_bundle(
 
 
 def bundle_identity(manifest: dict[str, Any]) -> str:
-    """Hash of every model in the bundle; older bundles carry only the GBDT one."""
-    return manifest.get("bundle_sha256", manifest["model_sha256"])
+    """Stable identity of a bundle, with compatibility for older SHA manifests."""
+    return manifest.get("bundle_identity", manifest.get("bundle_sha256", manifest.get("model_sha256", "")))
 
 
 def load_bundle_fcn(
     bundle: str | Path, families: tuple[str, ...], device: str = "auto"
 ) -> dict[str, FcnModel]:
-    """The bundle's FCN models for ``families``, each verified against its hash."""
+    """Load the bundle's FCN models after checking stored file metadata."""
     manifest = read_bundle_manifest(bundle)
     stored = manifest.get("fcn", {})
     missing = [family for family in families if family not in stored]
@@ -176,10 +189,17 @@ def load_bundle_fcn(
             "run run-retrain with this ordering first"
         )
     for family in families:
-        for name, digest in stored[family].items():
+        for name, expected in stored[family].items():
             path = Path(bundle) / FCN_DIR / family / name
-            if not path.is_file() or sha256_file(path) != digest:
-                raise BundleError(f"bundle FCN file is missing or corrupt: {path}")
+            if not path.is_file():
+                raise BundleError(f"bundle FCN file is missing: {path}")
+            stat = path.stat()
+            if isinstance(expected, dict):
+                if stat.st_size != expected.get("size_bytes") or stat.st_mtime_ns != expected.get("modified_ns"):
+                    raise BundleError(f"bundle FCN file metadata changed: {path}")
+            elif sha256_file(path) != expected:
+                # Compatibility for FCN entries from older bundles.
+                raise BundleError(f"bundle FCN file is corrupt: {path}")
     return load_fcn_models(Path(bundle) / FCN_DIR, families, device=device)
 
 
@@ -204,7 +224,7 @@ def promote(registry: str | Path, bundle: str | Path, gate: dict[str, Any]) -> N
             {
                 "bundle_id": manifest["bundle_id"],
                 "bundle_path": str(Path(bundle).resolve()),
-                "model_sha256": manifest["model_sha256"],
+                "model_identity": bundle_identity(manifest),
                 "promoted_at": datetime.now(timezone.utc).isoformat(),
                 "gate": gate,
             },

@@ -8,7 +8,7 @@ import xml.etree.ElementTree as ET
 
 import pandas as pd
 
-from recsys_vnpt.paths import source_artifact_path
+from recsys_vnpt.paths import source_artifact_path, source_root
 
 
 USER_METADATA_NAME = "month_mytv_info.parquet"

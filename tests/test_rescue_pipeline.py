@@ -177,6 +177,10 @@ def test_client_output_manifest_commits_and_reads_immutable_generations(tmp_path
     assert new_snapshot.homepage[0]["d"].startswith("new-rule-")
     assert reloaded_old.homepage == old_snapshot.homepage
     assert set(new_snapshot.manifest["files"]) == {"rulename.json", "rule_content.txt"}
+    assert all(
+        "sha256" not in entry and {"size_bytes", "modified_ns"}.issubset(entry)
+        for entry in new_snapshot.manifest["files"].values()
+    )
     assert (output / "rulename.json").read_text(encoding="utf-8") == json.dumps(
         new_snapshot.homepage, indent=2, ensure_ascii=False
     )

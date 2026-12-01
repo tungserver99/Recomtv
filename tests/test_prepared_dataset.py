@@ -14,7 +14,6 @@ from recsys_vnpt.prepared_dataset import (
     prepared_dataset_paths,
     write_prepared_dataset_manifest,
 )
-from recsys_vnpt.source_manifest import sha256_file
 
 
 def _config(tmp_path, **overrides):
@@ -61,7 +60,11 @@ def _manifest(config, batch_id="b1"):
         batch_id,
         datetime(2025, 3, 1, tzinfo=timezone.utc),
         datetime(2025, 3, 1, tzinfo=timezone.utc),
-        ({"path": "duration/d.csv", "size_bytes": source.stat().st_size, "sha256": sha256_file(source)},),
+        ({
+            "path": "duration/d.csv",
+            "size_bytes": source.stat().st_size,
+            "modified_ns": source.stat().st_mtime_ns,
+        },),
     )
 
 
@@ -139,7 +142,7 @@ def test_default_batch_id_does_not_change_prepared_dataset_cache_key(tmp_path):
 
 
 @pytest.mark.parametrize("verify_input_hashes", [False, True])
-def test_input_validation_uses_configured_hash_policy(tmp_path, monkeypatch, verify_input_hashes):
+def test_input_validation_always_uses_metadata_checks(tmp_path, monkeypatch, verify_input_hashes):
     config = _config(tmp_path, verify_input_hashes=verify_input_hashes)
     observed = []
     monkeypatch.setattr(
@@ -150,7 +153,7 @@ def test_input_validation_uses_configured_hash_policy(tmp_path, monkeypatch, ver
 
     runner._validate_input(config, "b1")
 
-    assert observed == [verify_input_hashes]
+    assert observed == [False]
 
 
 def test_prepared_dataset_rejects_missing_or_changed_artifacts(tmp_path):

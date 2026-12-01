@@ -92,9 +92,9 @@ class BatchConfig:
     poll_seconds: int = 30
     min_free_bytes: int = 10 * 1024**3
     include_behavior: bool = False
-    # Content hashing is the strict default for existing deployments. Set to
-    # false when input storage is trusted and metadata validation is preferred.
-    verify_input_hashes: bool = True
+    # Retained as a config compatibility key. Raw input integrity is metadata
+    # based; this legacy flag never triggers a full-file read.
+    verify_input_hashes: bool = False
     num_shards: int = 16
     workers: int = 1
     shard_retries: int = 1
@@ -247,7 +247,12 @@ class BatchConfig:
         return stable_hash({k: v for k, v in asdict(self).items() if k not in operational})
 
     def root(self, name: str) -> Path:
-        return Path(getattr(self, name)).expanduser()
+        path = Path(getattr(self, name)).expanduser()
+        if path.is_absolute():
+            return path
+        from recsys_vnpt.paths import project_root
+
+        return project_root() / path
 
 
 def load_config(path: str | Path) -> BatchConfig:
@@ -289,7 +294,7 @@ class ReadyManifest:
     batch_started_at: datetime
     created_at: datetime
     files: tuple[dict[str, Any], ...] = field(default_factory=tuple)
-    fingerprint_mode: str = "content_sha256"
+    fingerprint_mode: str = "metadata_path_size_mtime_v1"
     source_format: str = "legacy"
 
     @property
@@ -340,7 +345,7 @@ def load_and_validate_ready(
     batch_dir: str | Path,
     batch_id: str,
     *,
-    verify_checksums: bool = True,
+    verify_checksums: bool = False,
 ) -> ReadyManifest:
     """Parse ``_READY.json`` and optionally verify every listed file byte for byte.
 
@@ -363,8 +368,7 @@ def load_and_validate_ready(
     if verify_checksums and fingerprint_mode != "content_sha256":
         raise BatchError(
             "INPUT_INTEGRITY",
-            "READY manifest uses a metadata fingerprint and cannot verify content SHA-256; "
-            "rerun make-ready with verify_input_hashes=true",
+            "READY manifest uses a metadata fingerprint and has no content SHA-256 values",
         )
     if raw.get("batch_id") != batch_id or batch_dir.name != batch_id:
         raise BatchError(
@@ -474,44 +478,61 @@ def write_ready_manifest(
     batch_id: str | None = None,
     batch_started_at: datetime | None = None,
     *,
-    verify_input_hashes: bool = True,
+    verify_input_hashes: bool = False,
 ) -> Path:
-    """Commit a batch manifest using content hashes or fast file metadata.
+    """Commit a batch manifest using file metadata without reading raw contents.
 
-    The reference implementation of the upstream side of the protocol.
+    ``verify_input_hashes`` remains accepted for old callers but is ignored.
     """
     batch_dir = Path(batch_dir)
+    if not batch_dir.is_dir():
+        raise BatchError("INPUT_INTEGRITY", f"batch directory does not exist: {batch_dir}")
     if batch_started_at is not None and (
         batch_started_at.tzinfo is None or batch_started_at.utcoffset() is None
     ):
         raise ValueError("batch_started_at must carry a timezone")
+    batch_id = batch_id or batch_dir.name
     existing = batch_dir / READY_FILE
+    previous_started = None
+    previous_files: list[dict[str, Any]] | None = None
+    previous_format = None
     if existing.is_file():
-        manifest = load_and_validate_ready(
-            batch_dir, batch_id or batch_dir.name, verify_checksums=verify_input_hashes
-        )
-        if batch_started_at is not None and manifest.batch_started_at != batch_started_at:
+        # Preserve the original batch time while allowing changed metadata to
+        # refresh the manifest. Old SHA-based manifests are upgraded in place.
+        try:
+            old_payload = json.loads(existing.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as error:
+            raise BatchError("INPUT_INTEGRITY", f"unreadable {existing}: {error}") from error
+        if old_payload.get("batch_id") != batch_id or batch_dir.name != batch_id:
+            raise BatchError("INPUT_INTEGRITY", "batch id does not match existing READY manifest")
+        previous_started = batch_started_at_from_metadata(old_payload)
+        previous_files = old_payload.get("files") if isinstance(old_payload.get("files"), list) else None
+        previous_format = old_payload.get("source_format")
+        if batch_started_at is not None and previous_started != batch_started_at:
             raise BatchError("INPUT_INTEGRITY", "batch_started_at conflicts with the committed READY manifest")
-        return existing
     try:
         source_format = detect_data_format_from_names(_listed_files(batch_dir))
     except ValueError as error:
         raise BatchError("INPUT_INTEGRITY", str(error)) from error
-    batch_started_at = batch_started_at or datetime.now(timezone.utc)
-    fingerprint_mode = "content_sha256" if verify_input_hashes else "metadata_path_size_mtime_v1"
+    batch_started_at = batch_started_at or previous_started or datetime.now(timezone.utc)
+    fingerprint_mode = "metadata_path_size_mtime_v1"
     files = []
     for relative in sorted(_listed_files(batch_dir)):
         path = batch_dir / relative
         stat = path.stat()
-        entry = {"path": relative, "size_bytes": stat.st_size}
-        if verify_input_hashes:
-            entry["sha256"] = sha256_file(path)
-        else:
-            entry["modified_ns"] = stat.st_mtime_ns
-        files.append(entry)
+        files.append({"path": relative, "size_bytes": stat.st_size, "modified_ns": stat.st_mtime_ns})
+    if previous_files is not None:
+        old_files = sorted(
+            (row.get("path"), row.get("size_bytes"), row.get("modified_ns"))
+            for row in previous_files
+            if isinstance(row, dict)
+        )
+        new_files = sorted((row["path"], row["size_bytes"], row["modified_ns"]) for row in files)
+        if previous_format == source_format and old_files == new_files:
+            return existing
     payload = {
         "schema_version": READY_SCHEMA_VERSION,
-        "batch_id": batch_id or batch_dir.name,
+        "batch_id": batch_id,
         "batch_started_at": batch_started_at.isoformat(),
         "created_at": datetime.now(timezone.utc).isoformat(),
         "fingerprint_mode": fingerprint_mode,
