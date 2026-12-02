@@ -134,6 +134,7 @@ class BatchConfig:
     default_batch_id: str = "data"
     device: str | None = None
     inference_history_days: int | None = None
+    prepare_workers: int = 4
 
     def __post_init__(self) -> None:
         problems = []
@@ -157,8 +158,8 @@ class BatchConfig:
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
                 problems.append(f"{name} must be a positive integer")
-        if self.num_shards < 1 or self.workers < 1:
-            problems.append("num_shards and workers must be positive")
+        if self.num_shards < 1 or self.workers < 1 or self.prepare_workers < 1:
+            problems.append("num_shards, workers and prepare_workers must be positive")
         if self.shard_retries < 0:
             problems.append("shard_retries cannot be negative")
         if self.candidate_budget < 200:
@@ -239,7 +240,7 @@ class BatchConfig:
         operational = {
             "incoming_root", "work_root", "delivery_root", "model_registry",
             "time_train", "time_valid", "time_test",
-            "input_wait_seconds", "poll_seconds", "min_free_bytes", "workers", "shard_retries",
+            "input_wait_seconds", "poll_seconds", "min_free_bytes", "workers", "prepare_workers", "shard_retries",
             "num_shards", "gate_max_regression", "gate_evaluation_profiles", "sla_seconds",
             "qualification_workloads", "qualification_repetitions", "verify_input_hashes",
             "default_batch_id",

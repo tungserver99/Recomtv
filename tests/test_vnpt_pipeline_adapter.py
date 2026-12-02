@@ -60,8 +60,8 @@ def test_user_and_watch_readers_feed_the_existing_prepare_schema(tmp_path, monke
     chunks = list(_iter_duration_chunks(tmp_path))
 
     assert list(users.columns[:6]) == ["username", "province", "tentinh", "sex", "birthday", "package_code"]
-    assert chunks[0].loc[0, "profile_id"] == "7"
-    assert chunks[0].loc[0, "content_id"] == "42"
+    assert chunks[0].loc[0, "profile_id"] == "0007"
+    assert chunks[0].loc[0, "content_id"] == "00042"
     assert chunks[0].loc[0, "duration"] == 90
     assert pd.Timestamp(chunks[0].loc[0, "create_date"]) == pd.Timestamp("2026-11-15 12:30:00")
 

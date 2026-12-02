@@ -108,7 +108,18 @@ def content_scope_as_of(
     Contents outside every rule are dropped: 31% of the catalog belongs to no
     rule, so the system cannot serve them and they only dilute the pools.
     """
-    columns = [
+    path = canonical / "contents.parquet"
+    # VNPT's canonical catalog uses ``create_date`` and may not contain
+    # ``total_episode``. Inspect only the Parquet schema first so we can read
+    # the available feature columns without loading the full catalog or
+    # asking Arrow for fields that do not exist.
+    import pyarrow.parquet as pq
+
+    available = set(pq.read_schema(path).names)
+    if "content_id" not in available:
+        raise ValueError("canonical content catalog is missing content_id")
+    date_column = "createdate" if "createdate" in available else "create_date"
+    desired_columns = [
         "content_id",
         "content_duration",
         "content_publish_year",
@@ -120,7 +131,19 @@ def content_scope_as_of(
         "createdate",
         "publish_date",
     ]
-    catalog = pd.read_parquet(canonical / "contents.parquet", columns=columns)
+    read_columns = [
+        column for column in desired_columns
+        if column in available or column == date_column
+    ]
+    catalog = pd.read_parquet(path, columns=read_columns)
+    # Catalog descriptors are optional in the VNPT source. Preserve the model
+    # feature layout and use neutral values when an optional descriptor is
+    # absent; content_id remains the only required field here.
+    for column in desired_columns:
+        if column not in catalog:
+            catalog[column] = pd.NaT if column == "createdate" else np.nan
+    if date_column != "createdate" and date_column in catalog:
+        catalog["createdate"] = catalog[date_column]
     catalog["content_id"] = catalog["content_id"].astype(str)
 
     published = pd.to_datetime(catalog["publish_date"], errors="coerce")

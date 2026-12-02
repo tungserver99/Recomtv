@@ -204,11 +204,38 @@ def load_bundle_fcn(
 
 
 def promoted_bundle(registry: str | Path) -> Path | None:
-    """The bundle the pointer names, or None when nothing was promoted yet."""
-    pointer = Path(registry) / PROMOTED
+    """Resolve the promoted bundle from a portable pointer.
+
+    New pointers store a path relative to the registry's parent. Older
+    pointers may contain an absolute path from another OS;
+    when that path is not usable here, resolve the immutable bundle by ID.
+    """
+    registry = Path(registry)
+    pointer = registry / PROMOTED
     if not pointer.is_file():
         return None
-    return Path(json.loads(pointer.read_text(encoding="utf-8"))["bundle_path"])
+    document = json.loads(pointer.read_text(encoding="utf-8"))
+    raw_path = document.get("bundle_path")
+    candidate = None
+    if raw_path:
+        raw = Path(raw_path)
+        candidate = raw if raw.is_absolute() else registry.parent / raw
+        if candidate.is_dir():
+            return candidate.resolve()
+
+    bundle_id = document.get("bundle_id")
+    if bundle_id:
+        for by_id in (
+            registry.parent / "work" / "models" / str(bundle_id),
+            registry.parent / "models" / str(bundle_id),
+        ):
+            if by_id.is_dir():
+                return by_id.resolve()
+        if candidate is None:
+            candidate = registry.parent / "work" / "models" / str(bundle_id)
+    if candidate is None:
+        raise BundleError(f"promoted model pointer is missing bundle_path and bundle_id: {pointer}")
+    return candidate
 
 
 def promote(registry: str | Path, bundle: str | Path, gate: dict[str, Any]) -> None:
@@ -223,7 +250,11 @@ def promote(registry: str | Path, bundle: str | Path, gate: dict[str, Any]) -> N
         json.dumps(
             {
                 "bundle_id": manifest["bundle_id"],
-                "bundle_path": str(Path(bundle).resolve()),
+                # Keep the pointer valid when the same checkout is opened via
+                # Windows, WSL, or another machine at a different root path.
+                "bundle_path": Path(
+                    os.path.relpath(Path(bundle).resolve(), registry.parent.resolve())
+                ).as_posix(),
                 "model_identity": bundle_identity(manifest),
                 "promoted_at": datetime.now(timezone.utc).isoformat(),
                 "gate": gate,

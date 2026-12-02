@@ -105,7 +105,7 @@ def test_identifier_normalization_removes_only_numeric_float_artifacts():
 def test_interaction_catalog_audit_separates_scope_and_reports_time_quality(tmp_path):
     interactions = tmp_path / "interactions.parquet"
     interactions.mkdir()
-    pd.DataFrame(
+    frame = pd.DataFrame(
         {
             "profile_id": ["p1", "p2", "p3"],
             "content_id": ["eligible", "old", "unknown"],
@@ -113,13 +113,27 @@ def test_interaction_catalog_audit_separates_scope_and_reports_time_quality(tmp_
             "date_time": [None, None, None],
             "duration": [100.0, 200.0, 25 * 60 * 60.0],
         }
-    ).to_parquet(interactions / "part_00000.parquet", index=False)
+    )
+    frame.to_parquet(interactions / "part_00000.parquet", index=False)
 
+    audit_events = []
     metrics = _interaction_catalog_audit(
         interactions,
         {"eligible"},
         {"eligible", "old"},
+        progress_callback=lambda event, **fields: audit_events.append((event, fields)),
     )
+    in_memory = _interaction_catalog_audit(frame, {"eligible"}, {"eligible", "old"})
+    assert in_memory == metrics
+    assert [fields["status"] for event, fields in audit_events if event == "interaction_catalog_audit"] == ["started", "completed"]
+    combined_metrics, playback = _interaction_catalog_audit(
+        interactions,
+        {"eligible"},
+        {"eligible", "old"},
+        playback_columns=["profile_id", "content_id", "duration", "date_time"],
+    )
+    assert combined_metrics == metrics
+    assert playback["content_id"].tolist() == ["eligible"]
 
     by_class = metrics["by_catalog_class"]
     assert by_class["eligible"]["rows"] == 1

@@ -142,15 +142,23 @@ def _roots(
     data: Path,
     temporal: Path | None = None,
     data_end_at=None,
+    work: Path | None = None,
+    prepare_workers: int = 4,
 ) -> Iterator[None]:
     """Point the raw readers at the batch and generated artifacts at ``data``."""
     names = (
         "RECSYS_VNPT_SOURCE_ROOT", "RECSYS_VNPT_DATA_ROOT",
         "RECSYS_VNPT_TEMPORAL_ROOT", "RECSYS_VNPT_DATA_END_AT",
+        "RECSYS_VNPT_WORK_ROOT", "RECSYS_VNPT_PREPARE_WORKERS",
     )
     saved = {name: os.environ.get(name) for name in names}
     os.environ["RECSYS_VNPT_SOURCE_ROOT"] = str(source)
     os.environ["RECSYS_VNPT_DATA_ROOT"] = str(data)
+    if work is not None:
+        os.environ["RECSYS_VNPT_WORK_ROOT"] = str(work)
+    else:
+        os.environ.pop("RECSYS_VNPT_WORK_ROOT", None)
+    os.environ["RECSYS_VNPT_PREPARE_WORKERS"] = str(prepare_workers)
     if temporal is not None:
         os.environ["RECSYS_VNPT_TEMPORAL_ROOT"] = str(temporal)
     else:
@@ -230,7 +238,7 @@ def _prepare(
 
     data_root = data_root or prepared_dataset_paths(config, manifest).artifact_root
     source = config.root("incoming_root") / manifest.batch_id
-    with _roots(source, data_root):
+    with _roots(source, data_root, work=config.root("work_root"), prepare_workers=config.prepare_workers):
         try:
             if progress:
                 progress("canonical_prepare", status="started", temporal=temporal)

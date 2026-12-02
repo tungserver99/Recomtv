@@ -16,6 +16,33 @@ import pytest
 from recsys_vnpt import content_scorer
 
 
+def test_content_scope_accepts_vnpt_catalog_schema_without_total_episode(tmp_path):
+    canonical = tmp_path / "canonical"
+    canonical.mkdir()
+    pd.DataFrame(
+        {
+            "content_id": ["movie-1"],
+            "content_duration": [3600],
+            "content_publish_year": [2024],
+            "create_date": [pd.Timestamp("2024-01-01")],
+            "publish_date": [pd.Timestamp("2024-01-01")],
+            "type_id": ["movie"],
+            "content_family": ["film"],
+            "content_category_name": ["drama"],
+            "content_country": ["VN"],
+        }
+    ).to_parquet(canonical / "contents.parquet", index=False)
+    membership = pd.DataFrame({"content_id": ["movie-1"], "rule_id": ["rule-1"]})
+
+    scope, _, _ = content_scorer.content_scope_as_of(
+        canonical, pd.Timestamp("2025-01-01"), membership
+    )
+
+    assert scope.contents.loc[0, "content_id"] == "movie-1"
+    assert scope.contents.loc[0, "total_episode_log"] == 0
+    assert scope.contents.loc[0, "content_age_days"] == pytest.approx(365)
+
+
 def _scope(contents_by_rule: dict[str, list[str]]) -> content_scorer.ContentScope:
     content_ids = sorted({c for values in contents_by_rule.values() for c in values})
     frame = pd.DataFrame(

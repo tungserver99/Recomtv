@@ -7,13 +7,15 @@ writing the canonical parquet set.
 
 
 from collections import defaultdict
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, replace
+import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 import pandas as pd
 
@@ -58,6 +60,8 @@ from recsys_vnpt.source_manifest import (
     write_source_manifest,
 )
 
+VNPT_WATCH_CACHE_VERSION = "vnpt-watch-fast-v5"
+
 
 def _notify_progress(callback, event: str, **fields: Any) -> None:
     if callback is not None:
@@ -91,6 +95,22 @@ def _reader_snapshot_timestamp(filename_date: Any, source_partition: Any) -> pd.
     raise ValueError("VNPT content rows need filename_date or a data_date partition")
 
 
+def _reader_snapshot_timestamps(filename_dates: pd.Series, source_partitions: pd.Series) -> pd.Series:
+    values = filename_dates.astype("string").str.strip()
+    timestamps = pd.Series(pd.NaT, index=filename_dates.index, dtype="datetime64[ns]")
+    compact = values.str.fullmatch(r"\d{8}", na=False)
+    timestamps.loc[compact] = pd.to_datetime(values.loc[compact], format="%Y%m%d", errors="coerce")
+    other = values.notna() & values.ne("") & ~compact
+    timestamps.loc[other] = pd.to_datetime(values.loc[other], errors="coerce")
+    partitions = source_partitions.astype("string")
+    partition_dates = partitions.str.extract(r"^data_date=(\d{8})$", expand=False)
+    fallback = timestamps.isna() & partition_dates.notna()
+    timestamps.loc[fallback] = pd.to_datetime(partition_dates.loc[fallback], format="%Y%m%d", errors="coerce")
+    if timestamps.isna().any():
+        raise ValueError("VNPT content rows need filename_date or a data_date partition")
+    return timestamps
+
+
 def _vnpt_content_sources(project_root: Path, domain: str) -> tuple[list[ContentSnapshot], pd.DataFrame, list[dict[str, str]]]:
     from recsys_vnpt.vnpt_reader import read_content_table
 
@@ -111,10 +131,7 @@ def _vnpt_content_sources(project_root: Path, domain: str) -> tuple[list[Content
             partitions = frame["source_partition"] if "source_partition" in frame else pd.Series(pd.NA, index=frame.index)
             frame = frame.drop(columns=["source_file", "source_partition"], errors="ignore")
             filename_dates = frame["filename_date"] if "filename_date" in frame else pd.Series(pd.NA, index=frame.index)
-            frame["_reader_timestamp"] = [
-                _reader_snapshot_timestamp(filename_date, partition)
-                for filename_date, partition in zip(filename_dates, partitions)
-            ]
+            frame["_reader_timestamp"] = _reader_snapshot_timestamps(filename_dates, partitions)
             frame["_reader_source"] = source_files
             for (source_file, timestamp), rows in frame.groupby(
                 ["_reader_source", "_reader_timestamp"], sort=False, dropna=False
@@ -189,28 +206,34 @@ def _latest_json(directory: Path, name: str) -> Path:
 
 
 def _latest_vnpt_partition(root: Path, table: str, reader) -> pd.DataFrame:
-    latest: str | None = None
-    latest_chunks: list[pd.DataFrame] = []
-    for chunk in reader(root):
-        if chunk.empty:
+    table_root = root / table
+    partitions = sorted(
+        (path for path in table_root.iterdir() if path.is_dir() and (path.name.startswith("data_date=") or path.name.startswith("data_month="))),
+        key=lambda path: path.name,
+        reverse=True,
+    ) if table_root.is_dir() else []
+    if not partitions:
+        # Preserve behavior for non-partitioned deliveries.
+        candidate_sets = [None]
+    else:
+        candidate_sets = [
+            sorted(path for path in partition.rglob("*") if path.is_file() and path.suffix.lower() in {".deflate", ".parquet"})
+            for partition in partitions
+        ]
+    for files in candidate_sets:
+        if files is not None and not files:
             continue
-        if "source_partition" not in chunk:
-            raise ValueError(f"VNPT reader did not return source_partition for {table}")
-        partitions = chunk["source_partition"].dropna().astype(str)
-        if partitions.empty:
-            continue
-        chunk_latest = partitions.max()
-        if latest is None or chunk_latest > latest:
-            latest = chunk_latest
-            latest_chunks = [chunk.loc[chunk["source_partition"].astype("string").eq(latest)]]
-        elif chunk_latest == latest:
-            latest_chunks.append(chunk.loc[chunk["source_partition"].astype("string").eq(latest)])
-    if not latest_chunks or latest is None:
-        raise FileNotFoundError(f"No rows for VNPT table {table} under {root}")
-    frame = pd.concat(latest_chunks, ignore_index=True, sort=False)
-    return frame.drop(
-        columns=["source_file", "source_partition"], errors="ignore"
-    ).reset_index(drop=True)
+        chunks = []
+        for chunk in reader(root) if files is None else reader(root, files=files):
+            if chunk.empty:
+                continue
+            if "source_partition" not in chunk:
+                raise ValueError(f"VNPT reader did not return source_partition for {table}")
+            chunks.append(chunk)
+        if chunks:
+            frame = pd.concat(chunks, ignore_index=True, sort=False)
+            return frame.drop(columns=["source_file", "source_partition"], errors="ignore").reset_index(drop=True)
+    raise FileNotFoundError(f"No rows for VNPT table {table} under {root}")
 
 
 def _vnpt_table_files(root: Path, table: str) -> list[Path]:
@@ -296,25 +319,90 @@ def _iter_duration_chunks(
     remaining = max_rows
     source_base = source_root(project_root)
     if detect_data_format(source_base) == "vnpt":
-        from recsys_vnpt.vnpt_reader import read_watch_history
+        from recsys_vnpt.vnpt_reader import PREPARE_WATCH_COLUMNS, _data_files
 
         found = False
-        for chunk in read_watch_history(source_base, chunk_size=500_000):
-            if remaining is not None and remaining <= 0:
-                break
-            if remaining is not None:
-                chunk = chunk.head(remaining)
-                remaining -= len(chunk)
-            if chunk.empty:
-                continue
-            found = True
-            source_name = str(chunk["source_file"].iloc[0]) if "source_file" in chunk else "watch_history_v2"
-            _notify_progress(progress_callback, "duration_chunk", file=source_name, rows=len(chunk), chunk_rows=len(chunk), format="vnpt")
-            canonical = chunk.drop(columns=["source_file", "source_partition"], errors="ignore")
-            yield _normalize_duration_chunk(
-                canonical,
-                require_precise_create_date=require_precise_create_date,
-            )
+        source_files = _data_files(source_base, "watch_history_v2")
+        workers = min(
+            max(1, int(os.environ.get("RECSYS_VNPT_PREPARE_WORKERS", "4"))),
+            os.cpu_count() or 1,
+            len(source_files),
+        )
+        if max_rows is None and source_files and all(path.suffix.lower() in {".deflate", ".parquet"} for path in source_files):
+            work_root = Path(os.environ.get("RECSYS_VNPT_WORK_ROOT", str(source_base.parent / "work")))
+            cache_root = work_root / "vnpt_cache" / "watch_history_v2"
+            cache_root.mkdir(parents=True, exist_ok=True)
+            if workers > 1:
+                with ProcessPoolExecutor(max_workers=workers) as pool:
+                    next_submit = 0
+                    pending: list[tuple[Path, Any]] = []
+                    for _ in range(min(workers, len(source_files))):
+                        path = source_files[next_submit]
+                        pending.append((path, pool.submit(_prepare_watch_file_cache, str(source_base), str(path), str(cache_root), require_precise_create_date)))
+                        next_submit += 1
+                    while pending:
+                        path, future = pending.pop(0)
+                        result = future.result()
+                        if next_submit < len(source_files):
+                            next_path = source_files[next_submit]
+                            pending.append((next_path, pool.submit(_prepare_watch_file_cache, str(source_base), str(next_path), str(cache_root), require_precise_create_date)))
+                            next_submit += 1
+                        yield from _read_watch_cache(result, path, remaining, progress_callback)
+                        if remaining is not None:
+                            remaining -= min(int(result["rows"]), remaining)
+                            if remaining <= 0:
+                                break
+            else:
+                for path in source_files:
+                    result = _prepare_watch_file_cache(str(source_base), str(path), str(cache_root), require_precise_create_date)
+                    yield from _read_watch_cache(result, path, remaining, progress_callback)
+                    if remaining is not None:
+                        remaining -= min(int(result["rows"]), remaining)
+                        if remaining <= 0:
+                            break
+            found = bool(source_files)
+        else:
+            if source_files and all(path.suffix.lower() == ".parquet" for path in source_files):
+                import pyarrow.parquet as pq
+                for path in source_files:
+                    parquet = pq.ParquetFile(path)
+                    available = list(parquet.schema_arrow.names)
+                    missing = sorted(set(PREPARE_WATCH_COLUMNS[:5]) - set(available))
+                    if missing:
+                        raise ValueError(f"{path} is missing VNPT watch columns: {missing}")
+                    selected = [name for name in PREPARE_WATCH_COLUMNS if name in available]
+                    emitted = 0
+                    for batch in parquet.iter_batches(batch_size=500_000, columns=selected):
+                        chunk = batch.to_pandas()
+                        if remaining is not None:
+                            chunk = chunk.head(remaining)
+                            remaining -= len(chunk)
+                        if chunk.empty:
+                            break
+                        found = True
+                        emitted += len(chunk)
+                        source_partition = next((part for part in path.parts if part.startswith(("data_date=", "data_month="))), None)
+                        _notify_progress(progress_callback, "duration_chunk", file=path.name, source_partition=source_partition, rows=emitted, chunk_rows=len(chunk), format="vnpt")
+                        yield _normalize_duration_chunk(chunk, require_precise_create_date=require_precise_create_date)
+                        if remaining is not None and remaining <= 0:
+                            break
+                    if remaining is not None and remaining <= 0:
+                        break
+            else:
+                from recsys_vnpt.vnpt_reader import read_watch_history
+                deflate_files = [path for path in source_files if path.suffix.lower() == ".deflate"]
+                for chunk in read_watch_history(source_base, chunk_size=500_000, projection=PREPARE_WATCH_COLUMNS, files=deflate_files):
+                    if remaining is not None and remaining <= 0:
+                        break
+                    if remaining is not None:
+                        chunk = chunk.head(remaining)
+                        remaining -= len(chunk)
+                    if chunk.empty:
+                        continue
+                    found = True
+                    source_name = str(chunk["source_file"].iloc[0]) if "source_file" in chunk else "watch_history_v2"
+                    _notify_progress(progress_callback, "duration_chunk", file=source_name, source_partition=chunk["source_partition"].iloc[0] if "source_partition" in chunk else None, rows=len(chunk), chunk_rows=len(chunk), format="vnpt")
+                    yield _normalize_duration_chunk(chunk.drop(columns=["source_file", "source_partition"], errors="ignore"), require_precise_create_date=require_precise_create_date)
         if not found:
             raise FileNotFoundError(f"No watch history rows under VNPT source: {source_base}")
         return
@@ -422,6 +510,126 @@ def _read_duration(project_root: Path, max_rows: int | None = None) -> pd.DataFr
     return pd.concat(frames, ignore_index=True)
 
 
+def _prepare_watch_file_cache(source_root_text: str, source_path_text: str, cache_root_text: str, require_precise: bool) -> dict[str, Any]:
+    """Spawn-safe per-file parser; publish cache only after every parquet part succeeds."""
+    from recsys_vnpt.vnpt_reader import PREPARE_WATCH_COLUMNS, read_watch_history
+
+    source_root_path, source_path, cache_root = Path(source_root_text), Path(source_path_text), Path(cache_root_text)
+    header = source_path.parent / "_header.csv"
+    source_stat = source_path.stat()
+    header_stat = header.stat() if header.is_file() else None
+    identity = {
+        "source_root": source_root_path.resolve().as_posix(),
+        "relative": source_path.relative_to(source_root_path).as_posix(),
+        "size": source_stat.st_size, "mtime_ns": source_stat.st_mtime_ns,
+        "header_size": header_stat.st_size if header_stat else None,
+        "header_mtime_ns": header_stat.st_mtime_ns if header_stat else None,
+        "parser": VNPT_WATCH_CACHE_VERSION, "require_precise_create_date": bool(require_precise),
+    }
+    key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode("utf-8")).hexdigest()[:32]
+    target = cache_root / key
+    cache_root.mkdir(parents=True, exist_ok=True)
+    marker = target / "success.json"
+    def read_complete_cache() -> dict[str, Any] | None:
+        if not marker.is_file():
+            return None
+        try:
+            cached = json.loads(marker.read_text(encoding="utf-8"))
+            parts = [target / name for name in [*cached["parts"], cached["mapping_counts"]]]
+            if cached.get("identity") == identity and all(part.is_file() for part in parts):
+                return {"directory": str(target), "parts": cached["parts"], "rows": int(cached["rows"]), "cache_hit": True}
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+        return None
+    cached_result = read_complete_cache()
+    if cached_result is not None:
+        return cached_result
+    staging = cache_root / f".{os.getpid()}.tmp"
+    staging.mkdir(parents=True, exist_ok=False)
+    part_names: list[str] = []
+    rows = 0
+    raw_counts: list[pd.DataFrame] = []
+    username_counts: list[pd.DataFrame] = []
+    member_counts: list[pd.DataFrame] = []
+    try:
+        if source_path.suffix.lower() == ".parquet":
+            try:
+                import pyarrow.parquet as pq
+            except ImportError as exc:
+                raise RuntimeError("Parquet VNPT watch input requires pyarrow") from exc
+            parquet = pq.ParquetFile(source_path)
+            available = list(parquet.schema_arrow.names)
+            missing = sorted(set(PREPARE_WATCH_COLUMNS[:5]) - set(available))
+            if missing:
+                raise ValueError(f"{source_path} is missing VNPT watch columns: {missing}")
+            selected = [name for name in PREPARE_WATCH_COLUMNS if name in available]
+            source_chunks = (batch.to_pandas() for batch in parquet.iter_batches(batch_size=500_000, columns=selected))
+        else:
+            source_chunks = read_watch_history(source_root_path, chunk_size=500_000, projection=PREPARE_WATCH_COLUMNS, files=[source_path])
+        for idx, frame in enumerate(source_chunks):
+            frame = _normalize_duration_chunk(frame.drop(columns=["source_file", "source_partition"], errors="ignore"), require_precise_create_date=require_precise)
+            raw_counts.append(frame[["profile_id", "username"]].dropna().groupby(["profile_id", "username"], as_index=False).size().rename(columns={"size": "mapping_interactions"}))
+            folded = frame[["profile_id", "username"]].copy()
+            folded["username"] = normalize_username(folded["username"])
+            username_counts.append(folded.dropna().groupby(["profile_id", "username"], as_index=False).size().rename(columns={"size": "mapping_interactions"}))
+            members = frame[["profile_id", "member_id"]].dropna().copy()
+            members["member_id"] = members["member_id"].astype("string").str.strip()
+            members = members[members["member_id"].ne("") & members["member_id"].ne("0")]
+            member_counts.append(members.groupby(["profile_id", "member_id"], as_index=False).size().rename(columns={"size": "mapping_interactions"}))
+            name = f"part_{idx:05d}.parquet"
+            frame.to_parquet(staging / name, index=False)
+            part_names.append(name)
+            rows += len(frame)
+        tagged_counts = []
+        for kind, frames, account_col in (("raw_username", raw_counts, "username"), ("username", username_counts, "username"), ("member", member_counts, "member_id")):
+            pairs = _combine_pair_counts(frames, account_col)
+            pairs = pairs.rename(columns={account_col: "account_id"})
+            pairs["kind"] = kind
+            tagged_counts.append(pairs)
+        mapping_path = "mapping_counts.parquet"
+        pd.concat(tagged_counts, ignore_index=True).to_parquet(staging / mapping_path, index=False)
+        (staging / "success.json").write_text(json.dumps({"identity": identity, "parts": part_names, "mapping_counts": mapping_path, "rows": rows}, sort_keys=True), encoding="utf-8")
+        if target.exists():
+            shutil.rmtree(target, ignore_errors=True)
+            if target.exists():
+                raise OSError(f"Could not replace invalid VNPT watch cache: {target}")
+        for attempt in range(5):
+            try:
+                staging.replace(target)
+                break
+            except PermissionError:
+                # Cloud-synced Windows folders can briefly hold a just-written
+                # parquet or directory handle. Retry atomic publication only.
+                cached_result = read_complete_cache()
+                if cached_result is not None:
+                    shutil.rmtree(staging, ignore_errors=True)
+                    return cached_result
+                if attempt == 4:
+                    raise
+                time.sleep(0.05 * (2 ** attempt))
+        return {"directory": str(target), "parts": part_names, "rows": rows, "cache_hit": False}
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+
+
+def _read_watch_cache(result: dict[str, Any], source_path: Path, max_rows: int | None, progress_callback) -> Iterable[pd.DataFrame]:
+    emitted = 0
+    source_partition = next((part for part in source_path.parts if part.startswith(("data_date=", "data_month="))), None)
+    mapping_counts = pd.read_parquet(Path(result["directory"]) / "mapping_counts.parquet") if max_rows is None else None
+    for index, part in enumerate(result["parts"]):
+        frame = pd.read_parquet(Path(result["directory"]) / part)
+        if max_rows is not None:
+            frame = frame.head(max(0, max_rows - emitted))
+        if frame.empty:
+            continue
+        if index == 0 and mapping_counts is not None:
+            frame.attrs["vnpt_mapping_counts"] = mapping_counts
+        emitted += len(frame)
+        _notify_progress(progress_callback, "duration_chunk", file=source_path.name, source_partition=source_partition, rows=emitted, chunk_rows=len(frame), format="vnpt", cache="hit" if result["cache_hit"] else "miss")
+        yield frame
+
+
 @dataclass(frozen=True)
 class StreamedDuration:
     interaction_rows: int
@@ -486,39 +694,28 @@ def _stream_duration_dataset(
                 progress_callback=progress_callback,
             )
         ):
+            cached_pairs = raw_chunk.attrs.pop("vnpt_mapping_counts", None)
             chunk = raw_chunk.copy()
-            raw_pair = (
-                chunk[["profile_id", "username"]]
-                .dropna()
-                .groupby(["profile_id", "username"], as_index=False)
-                .size()
-                .rename(columns={"size": "mapping_interactions"})
-            )
-            raw_counts.append(raw_pair)
-            chunk["username"] = normalize_username(chunk["username"])
-            username_counts.append(
-                chunk[["profile_id", "username"]]
-                .dropna()
-                .groupby(["profile_id", "username"], as_index=False)
-                .size()
-                .rename(columns={"size": "mapping_interactions"})
-            )
-            valid_member = chunk[["profile_id", "member_id"]].dropna().copy()
-            valid_member["member_id"] = (
-                valid_member["member_id"].astype("string").str.strip()
-            )
-            valid_member = valid_member[
-                valid_member["member_id"].ne("")
-                & valid_member["member_id"].ne("0")
-            ]
-            if not valid_member.empty:
-                member_counts.append(
-                    valid_member.groupby(
-                        ["profile_id", "member_id"], as_index=False
-                    )
-                    .size()
-                    .rename(columns={"size": "mapping_interactions"})
+            # attrs carried the per-file sidecar between reader and aggregator;
+            # it is transient metadata and must not be embedded in canonical parquet.
+            chunk.attrs.pop("vnpt_mapping_counts", None)
+            if cached_pairs is not None:
+                for kind, target, account_col in (("raw_username", raw_counts, "username"), ("username", username_counts, "username"), ("member", member_counts, "member_id")):
+                    pairs = cached_pairs.loc[cached_pairs["kind"].eq(kind), ["profile_id", "account_id", "mapping_interactions"]].rename(columns={"account_id": account_col})
+                    target.append(pairs)
+            else:
+                raw_counts.append(
+                    chunk[["profile_id", "username"]].dropna().groupby(["profile_id", "username"], as_index=False).size().rename(columns={"size": "mapping_interactions"})
                 )
+                username_counts.append(
+                    chunk[["profile_id", "username"]].dropna().groupby(["profile_id", "username"], as_index=False).size().rename(columns={"size": "mapping_interactions"})
+                )
+                valid_member = chunk[["profile_id", "member_id"]].dropna().copy()
+                valid_member["member_id"] = valid_member["member_id"].astype("string").str.strip()
+                valid_member = valid_member[valid_member["member_id"].ne("") & valid_member["member_id"].ne("0")]
+                if not valid_member.empty:
+                    member_counts.append(valid_member.groupby(["profile_id", "member_id"], as_index=False).size().rename(columns={"size": "mapping_interactions"}))
+            chunk["username"] = normalize_username(chunk["username"])
 
             chunk.to_parquet(
                 temp_interactions / f"part_{part_index:05d}.parquet",
@@ -776,12 +973,16 @@ def _read_canonical_interactions(
 
 
 def _interaction_catalog_audit(
-    path: Path,
+    path: Path | pd.DataFrame,
     eligible_content_ids: set[str],
     version_content_ids: set[str],
-) -> dict[str, Any]:
+    progress_callback=None,
+    playback_columns: list[str] | None = None,
+) -> dict[str, Any] | tuple[dict[str, Any], pd.DataFrame]:
     """Explain interaction scope filtering without treating exclusions as errors."""
-    files = sorted(path.glob("*.parquet")) if path.is_dir() else [path]
+    in_memory = isinstance(path, pd.DataFrame)
+    files = [path] if in_memory else sorted(path.glob("*.parquet")) if path.is_dir() else [path]
+    _notify_progress(progress_callback, "interaction_catalog_audit", status="started", parts=len(files))
     class_names = ("eligible", "historical_version_only", "unknown")
     rows = {name: 0 for name in class_names}
     distinct = {name: set() for name in class_names}
@@ -794,14 +995,27 @@ def _interaction_catalog_audit(
     duration_over_day = 0
     maximum_duration = 0.0
     channel_pattern = r"channel|kenh|truyen_hinh"
-    for file in files:
-        available = set(_parquet_columns(file))
-        selected = [
-            column
-            for column in ("content_id", "profile_id", "refer_path", "date_time", "duration")
-            if column in available
-        ]
-        frame = pd.read_parquet(file, columns=selected)
+    playback_frames: list[pd.DataFrame] = []
+    playback_selected = list(dict.fromkeys([*(playback_columns or []), "create_date", "content_id"]))
+    source_columns = dict.fromkeys(("content_id", "profile_id", "refer_path", "date_time", "duration", *(playback_columns or ()), "create_date"))
+    batch_iterator = None
+    if in_memory:
+        batch_iterator = iter((path,))
+    elif path.is_dir():
+        import pyarrow.dataset as ds
+
+        dataset = ds.dataset(str(path), format="parquet")
+        available = set(dataset.schema.names)
+        selected = [column for column in source_columns if column in available]
+        scanner = dataset.scanner(columns=selected, batch_size=250_000, use_threads=True)
+        batch_iterator = (batch.to_pandas() for batch in scanner.to_batches())
+    else:
+        available = set(_parquet_columns(path))
+        selected = [column for column in source_columns if column in available]
+        batch_iterator = iter((pd.read_parquet(path, columns=selected),))
+    batches_done = 0
+    for index, frame in enumerate(batch_iterator, start=1):
+        batches_done = index
         total_rows += len(frame)
         content_ids = frame["content_id"].astype("string")
         eligible_mask = content_ids.astype(str).isin(eligible_content_ids)
@@ -811,6 +1025,9 @@ def _interaction_catalog_audit(
             "historical_version_only": version_mask & ~eligible_mask,
             "unknown": ~version_mask,
         }
+        if playback_columns is not None:
+            selected_playback = [column for column in playback_selected if column in frame]
+            playback_frames.append(frame.loc[eligible_mask, selected_playback].copy())
         refer_path = frame.get(
             "refer_path", pd.Series(pd.NA, index=frame.index, dtype="string")
         ).astype("string")
@@ -840,6 +1057,8 @@ def _interaction_catalog_audit(
         duration_over_day += int(durations.gt(24 * 60 * 60).sum())
         if len(durations):
             maximum_duration = max(maximum_duration, float(durations.max()))
+        if not in_memory and index % 10 == 0:
+            _notify_progress(progress_callback, "interaction_catalog_audit", status="progress", batches_done=index, rows=total_rows)
     by_class = {
         name: {
             "rows": rows[name],
@@ -853,7 +1072,7 @@ def _interaction_catalog_audit(
         }
         for name in class_names
     }
-    return {
+    result = {
         "source_rows": total_rows,
         "classification_policy": (
             "eligible=current active tagged positive-duration catalog; "
@@ -869,6 +1088,19 @@ def _interaction_catalog_audit(
         "eligible_duration_over_24h_rows": duration_over_day,
         "eligible_maximum_duration_seconds": maximum_duration,
     }
+    if playback_columns is not None:
+        playback_source = pd.concat(playback_frames, ignore_index=True) if playback_frames else pd.DataFrame(columns=playback_selected)
+        if "create_date" in playback_source:
+            playback_source["create_date"] = pd.to_datetime(playback_source["create_date"], errors="coerce")
+        configured_cutoff = os.environ.get("RECSYS_VNPT_DATA_END_AT")
+        if configured_cutoff and "create_date" in playback_source:
+            cutoff = normalize_data_end_at(pd.Timestamp(configured_cutoff))
+            assert cutoff is not None
+            playback_source = playback_source[pd.to_datetime(playback_source["create_date"], errors="coerce").le(cutoff)].reset_index(drop=True)
+    _notify_progress(progress_callback, "interaction_catalog_audit", status="completed", parts=len(files), batches=batches_done, rows=total_rows)
+    if playback_columns is not None:
+        return result, playback_source.reset_index(drop=True)
+    return result
 
 
 def prepare_canonical_project(
@@ -1164,14 +1396,21 @@ def prepare_canonical_project(
     membership.to_parquet(membership_path, index=False)
     _notify_progress(progress_callback, "canonical_stage", stage="rule_membership", status="completed", pairs=len(membership))
 
-    interaction_catalog_audit = _interaction_catalog_audit(
+    _notify_progress(progress_callback, "canonical_stage", stage="interaction_audit_and_playback_read", status="started", parts=len(list(interactions_path.glob("*.parquet"))) if interactions_path.is_dir() else 1)
+    interaction_catalog_audit, playback_source = _interaction_catalog_audit(
         interactions_path,
         set(contents["content_id"].astype(str)),
         set(content_versions["content_id"].dropna().astype(str)),
+        progress_callback=progress_callback,
+        playback_columns=["profile_id", "content_id", "create_date", "duration", "uuid", "date_time"],
     )
-    playback_source = _read_canonical_interactions(
-        interactions_path,
-        content_ids=set(contents["content_id"].astype(str)),
+    _notify_progress(
+        progress_callback,
+        "canonical_stage",
+        stage="interaction_audit_and_playback_read",
+        status="completed",
+        audit_rows=interaction_catalog_audit["source_rows"],
+        playback_rows=len(playback_source),
     )
     _notify_progress(progress_callback, "canonical_stage", stage="playback_events_and_labels", status="started")
     playback_events, sessions, label_metrics = build_playback_events(

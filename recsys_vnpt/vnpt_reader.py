@@ -18,6 +18,7 @@ import re
 from typing import Iterable, Iterator, Sequence
 import zlib
 
+import numpy as np
 import pandas as pd
 
 from recsys_vnpt.canonical import canonicalize_content_tags
@@ -42,6 +43,11 @@ CONTENT_TABLES = {
 }
 WATCH_REQUIRED = ("profile_id", "username", "content_id", "duration", "create_date")
 WATCH_OPTIONAL = (
+    "member_id", "filename_date", "uuid", "request_id", "recommendation",
+    "refer_path", "date_time",
+)
+PREPARE_WATCH_COLUMNS = (
+    "profile_id", "username", "content_id", "duration", "create_date",
     "member_id", "filename_date", "uuid", "request_id", "recommendation",
     "refer_path", "date_time",
 )
@@ -112,11 +118,14 @@ def _iter_utf8_lines(path: Path, block_size: int = 256 * 1024) -> Iterator[str]:
     pending = ""
     with path.open("rb") as stream:
         while block := stream.read(block_size):
-            pending += decoder.decode(decompressor.decompress(block))
-            while "\n" in pending:
-                line, pending = pending.split("\n", 1)
+            parts = (pending + decoder.decode(decompressor.decompress(block))).split("\n")
+            pending = parts.pop()
+            for line in parts:
                 yield line.rstrip("\r")
-        pending += decoder.decode(decompressor.flush(), final=True)
+        parts = (pending + decoder.decode(decompressor.flush(), final=True)).split("\n")
+        pending = parts.pop()
+        for line in parts:
+            yield line.rstrip("\r")
     if not decompressor.eof:
         raise ValueError(f"Incomplete zlib stream: {path.name}")
     if pending:
@@ -269,10 +278,69 @@ def _to_frame(records: list[dict[str, object]], source_files: list[str], partiti
     return frame
 
 
+def _fast_watch_record(values: Sequence[str | None], columns: Sequence[str], index: dict[str, int]) -> dict[str, object] | None:
+    """Select duration-reader values only; date/number parsing is batch vectorized."""
+    if len(values) != len(columns):
+        return None
+    for name in WATCH_REQUIRED:
+        if name not in index or _string(values[index[name]]) is None:
+            return None
+    if "content_type" in index and _string(values[index["content_type"]]) is None:
+        return None
+    result = {
+        name: values[index[name]]
+        for name in (*WATCH_REQUIRED, *WATCH_OPTIONAL)
+        if name in index
+    }
+    filename_date = _string(result.get("filename_date"))
+    if filename_date is not None and not re.fullmatch(r"\d{8}", filename_date):
+        return None
+    for name in ("profile_id", "content_id", "member_id", "request_id", "uuid", "username",
+                 "recommendation", "refer_path", "filename_date"):
+        if name in result:
+            result[name] = _string(result[name])
+    return result
+
+
+def _convert_watch_batch(
+    records: list[dict[str, object]], sources: list[str], partitions: list[str],
+    row_numbers: list[int], report: TableStats,
+) -> pd.DataFrame:
+    frame = pd.DataFrame.from_records(records)
+    duration = pd.to_numeric(frame["duration"], errors="coerce")
+    create_date = pd.to_datetime(frame["create_date"], errors="coerce")
+    raw_date_time = frame.get("date_time", pd.Series(pd.NA, index=frame.index))
+    date_time = pd.to_datetime(raw_date_time, errors="coerce")
+    valid_duration = duration.notna() & np.isfinite(duration.to_numpy(dtype=float, na_value=np.nan))
+    valid_create = create_date.notna()
+    has_date_time = raw_date_time.map(lambda value: _string(value) is not None)
+    valid_date_time = ~has_date_time | date_time.notna()
+    valid = valid_duration & valid_create & valid_date_time
+    for pos, is_valid in enumerate(valid.tolist()):
+        if is_valid:
+            continue
+        reason = "invalid_duration" if not valid_duration.iloc[pos] else "invalid_create_date" if not valid_create.iloc[pos] else "unsafe_alignment_or_invalid_required_field"
+        report.rows_invalid += 1
+        report.add_issue(sources[pos], row_numbers[pos], reason)
+    frame = frame.loc[valid].copy()
+    frame["duration"] = duration.loc[valid].astype(float)
+    frame["create_date"] = create_date.loc[valid]
+    frame["date_time"] = date_time.loc[valid]
+    for name in WATCH_OPTIONAL:
+        if name not in frame:
+            frame[name] = pd.NaT if name == "date_time" else pd.NA
+    frame["source_file"] = [source for source, keep in zip(sources, valid.tolist()) if keep]
+    frame["source_partition"] = [partition for partition, keep in zip(partitions, valid.tolist()) if keep]
+    report.rows_valid += len(frame)
+    return frame
+
+
 def read_watch_history(
     root: str | Path,
     chunk_size: int = 100_000,
     stats: TableStats | None = None,
+    projection: Sequence[str] | None = None,
+    files: Sequence[str | Path] | None = None,
 ) -> Iterator[pd.DataFrame]:
     """Stream safe, validated `watch_history_v2` chunks in Recomtv's duration schema."""
     if chunk_size < 1:
@@ -283,16 +351,54 @@ def read_watch_history(
     pending: list[dict[str, object]] = []
     sources: list[str] = []
     partitions: list[str] = []
-    files = _data_files(base, "watch_history_v2")
-    if not files:
+    fast_records: list[dict[str, object]] = []
+    fast_sources: list[str] = []
+    fast_partitions: list[str] = []
+    fast_row_numbers: list[int] = []
+    source_files = sorted(Path(item) for item in files) if files is not None else _data_files(base, "watch_history_v2")
+    if not source_files:
         report.add_issue("watch_history_v2", None, "no_data_files")
-    for path in files:
+    for path in source_files:
+        column_index: dict[str, int] | None = None
         for values, columns, source, partition, row_number in _raw_rows(path, base, report):
+            if column_index is None:
+                column_index = {name: idx for idx, name in enumerate(columns)}
             missing = [name for name in WATCH_REQUIRED if name not in columns]
             if missing:
                 report.rows_invalid += 1
                 report.add_issue(source, row_number, "missing_required_columns")
                 continue
+            if projection is not None and len(values) == len(columns):
+                fast = _fast_watch_record(values, columns, column_index)
+                if fast is not None:
+                    if pending:
+                        frame = _to_frame(pending, sources, partitions)
+                        if projection is not None:
+                            selected = [name for name in projection if name in frame]
+                            frame = frame[selected + [name for name in ("source_file", "source_partition") if name not in selected]]
+                        yield frame
+                        pending, sources, partitions = [], [], []
+                    fast_records.append(fast)
+                    fast_sources.append(source)
+                    fast_partitions.append(partition)
+                    fast_row_numbers.append(row_number)
+                    if len(fast_records) >= chunk_size:
+                        frame = _convert_watch_batch(fast_records, fast_sources, fast_partitions, fast_row_numbers, report)
+                        if projection is not None:
+                            selected = [name for name in projection if name in frame]
+                            frame = frame[selected + [name for name in ("source_file", "source_partition") if name not in selected]]
+                        if not frame.empty:
+                            yield frame
+                        fast_records, fast_sources, fast_partitions, fast_row_numbers = [], [], [], []
+                    continue
+            if fast_records:
+                frame = _convert_watch_batch(fast_records, fast_sources, fast_partitions, fast_row_numbers, report)
+                if projection is not None:
+                    selected = [name for name in projection if name in frame]
+                    frame = frame[selected + [name for name in ("source_file", "source_partition") if name not in selected]]
+                if not frame.empty:
+                    yield frame
+                fast_records, fast_sources, fast_partitions, fast_row_numbers = [], [], [], []
             candidates = _watch_candidates(values, columns)
             if not candidates:
                 report.rows_invalid += 1
@@ -328,10 +434,26 @@ def read_watch_history(
             partitions.append(partition)
             report.rows_valid += 1
             if len(pending) >= chunk_size:
-                yield _to_frame(pending, sources, partitions)
+                frame = _to_frame(pending, sources, partitions)
+                if projection is not None:
+                    selected = [name for name in projection if name in frame]
+                    frame = frame[selected + [name for name in ("source_file", "source_partition") if name not in selected]]
+                yield frame
                 pending, sources, partitions = [], [], []
     if pending:
-        yield _to_frame(pending, sources, partitions)
+        frame = _to_frame(pending, sources, partitions)
+        if projection is not None:
+            selected = [name for name in projection if name in frame]
+            frame = frame[selected + [name for name in ("source_file", "source_partition") if name not in selected]]
+        if not frame.empty:
+            yield frame
+    if fast_records:
+        frame = _convert_watch_batch(fast_records, fast_sources, fast_partitions, fast_row_numbers, report)
+        if projection is not None:
+            selected = [name for name in projection if name in frame]
+            frame = frame[selected + [name for name in ("source_file", "source_partition") if name not in selected]]
+        if not frame.empty:
+            yield frame
     for field_name in WATCH_REQUIRED + WATCH_OPTIONAL:
         report.column_types[field_name] = "float" if field_name == "duration" else "datetime64[ns]" if field_name in {"create_date", "date_time"} else "string"
 
@@ -403,6 +525,7 @@ def _iter_simple_table(
     chunk_size: int,
     stats: TableStats,
     required_fields: Sequence[str] | None = None,
+    files: Sequence[str | Path] | None = None,
 ) -> Iterator[pd.DataFrame]:
     """Stream a regular table, selecting available mapped fields by header name."""
     required = tuple(required_fields if required_fields is not None else (fields or ()))
@@ -410,10 +533,10 @@ def _iter_simple_table(
         raise ValueError("chunk_size must be >= 1")
     if not stats.mapped_fields:
         stats.mapped_fields = list(fields) if fields is not None else list(RULE_REQUIRED)
-    files = _data_files(root, table)
-    if not files:
+    source_files = sorted(Path(item) for item in files) if files is not None else _data_files(root, table)
+    if not source_files:
         stats.add_issue(table, None, "no_data_files")
-    for path in files:
+    for path in source_files:
         source = _relative(path, root)
         if path.suffix.lower() == ".parquet":
             try:
@@ -515,22 +638,22 @@ def read_content_table(
         yield frame
 
 
-def read_tags(root: str | Path, chunk_size: int = 100_000, stats: TableStats | None = None) -> Iterator[pd.DataFrame]:
+def read_tags(root: str | Path, chunk_size: int = 100_000, stats: TableStats | None = None, files: Sequence[str | Path] | None = None) -> Iterator[pd.DataFrame]:
     report = stats if stats is not None else TableStats("tag_definitions")
     yield from _iter_simple_table(Path(root), "tag_definitions", TAG_FIELDS, chunk_size, report,
-                                  required_fields=("tag_id", "tag_name"))
+                                  required_fields=("tag_id", "tag_name"), files=files)
 
 
-def read_content_tags(root: str | Path, chunk_size: int = 100_000, stats: TableStats | None = None) -> Iterator[pd.DataFrame]:
+def read_content_tags(root: str | Path, chunk_size: int = 100_000, stats: TableStats | None = None, files: Sequence[str | Path] | None = None) -> Iterator[pd.DataFrame]:
     report = stats if stats is not None else TableStats("content_tags")
     yield from _iter_simple_table(Path(root), "content_tags", CONTENT_TAG_FIELDS, chunk_size, report,
-                                  required_fields=("content_id", "tag_id"))
+                                  required_fields=("content_id", "tag_id"), files=files)
 
 
-def read_rules(root: str | Path, chunk_size: int = 100_000, stats: TableStats | None = None) -> Iterator[pd.DataFrame]:
+def read_rules(root: str | Path, chunk_size: int = 100_000, stats: TableStats | None = None, files: Sequence[str | Path] | None = None) -> Iterator[pd.DataFrame]:
     report = stats if stats is not None else TableStats("recommend_rule_full_info")
     yield from _iter_simple_table(Path(root), "recommend_rule_full_info", None, chunk_size, report,
-                                  required_fields=RULE_REQUIRED)
+                                  required_fields=RULE_REQUIRED, files=files)
 
 
 def canonicalize_tag_data(content_tags: pd.DataFrame, tags: pd.DataFrame) -> pd.DataFrame:

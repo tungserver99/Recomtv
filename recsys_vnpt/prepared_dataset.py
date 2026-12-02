@@ -14,7 +14,7 @@ from recsys_vnpt.source_manifest import stable_hash
 
 
 PREPARED_DATASET_SCHEMA_VERSION = 1
-PREPARATION_CONTRACT_VERSION = 1
+PREPARATION_CONTRACT_VERSION = 2
 
 
 @dataclass(frozen=True)
