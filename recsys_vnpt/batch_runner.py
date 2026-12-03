@@ -71,6 +71,7 @@ from recsys_vnpt.scorer_bundle import (
     load_bundle_fcn,
     promote,
     promoted_bundle,
+    require_dynamic_feature_contract,
     save_bundle,
 )
 from recsys_vnpt.source_manifest import sha256_file, stable_hash
@@ -144,6 +145,10 @@ def _roots(
     data_end_at=None,
     work: Path | None = None,
     prepare_workers: int = 4,
+    label_fit_policy: str | None = None,
+    time_train: int | None = None,
+    time_valid: int | None = None,
+    time_test: int | None = None,
 ) -> Iterator[None]:
     """Point the raw readers at the batch and generated artifacts at ``data``."""
     names = (
@@ -166,6 +171,16 @@ def _roots(
     else:
         os.environ.pop("RECSYS_VNPT_WORK_ROOT", None)
     os.environ["RECSYS_VNPT_PREPARE_WORKERS"] = str(prepare_workers)
+    # Retrain may rebuild a temporal view from prepared canonical data. Keep
+    # that view aligned with the same window and label policy as Prepare.
+    for name, value in (
+        ("RECSYS_VNPT_LABEL_FIT_POLICY", label_fit_policy),
+        ("RECSYS_VNPT_TIME_TRAIN", time_train),
+        ("RECSYS_VNPT_TIME_VALID", time_valid),
+        ("RECSYS_VNPT_TIME_TEST", time_test),
+    ):
+        if value is not None:
+            os.environ[name] = str(value)
     if temporal is not None:
         os.environ["RECSYS_VNPT_TEMPORAL_ROOT"] = str(temporal)
     else:
@@ -654,6 +669,7 @@ def _promoted(
         model_source = "promoted"
     try:
         _, _, manifest = load_bundle(bundle)
+        _require_config_feature_contract(config, manifest)
         load_bundle_fcn(bundle, config.ordering.fcn_families, device=config.execution_device)
     except (BundleError, OSError, ValueError, KeyError) as error:
         raise BatchError("MODEL_UNAVAILABLE", str(error)) from error
@@ -1428,7 +1444,8 @@ def _evaluate_here(config: BatchConfig, bundle: Path | None = None) -> dict[str,
     fcn: dict[str, Any] = {}
     ordering = OrderingConfig()
     if bundle is not None:
-        rule_model, content_model, _ = load_bundle(bundle)
+        rule_model, content_model, bundle_manifest = load_bundle(bundle)
+        _require_config_feature_contract(config, bundle_manifest)
         fcn = load_bundle_fcn(bundle, config.ordering.fcn_families, device=config.execution_device)
         ordering = config.ordering
     result = evaluate_popularity_baseline(
@@ -1465,6 +1482,24 @@ def _evaluate_here(config: BatchConfig, bundle: Path | None = None) -> dict[str,
         "novel_positive_pairs": int(result.evaluation.get("novel_positive_pairs", 0)),
         **{name: float(result.evaluation[name]) for name in GATE_METRICS},
     }
+
+
+def _require_config_feature_contract(
+    config: BatchConfig, manifest: dict[str, Any]
+) -> dict[str, Any]:
+    contract = require_dynamic_feature_contract(manifest)
+    expected = config.feature_window_hours
+    actual = (
+        contract["feature_recent_hours"],
+        contract["feature_long_hours"],
+    )
+    if actual != expected:
+        raise BundleError(
+            "model historical feature horizons "
+            f"recent/long={actual} do not match deployment config {expected}; "
+            "run run-retrain with this config before inference or gate evaluation"
+        )
+    return contract
 
 
 def retrain_gate(
@@ -1563,7 +1598,16 @@ def run_retrain_batch(
             })
             temporal_root = config.root("work_root") / "temporal" / temporal_key
 
-        with _roots(config.root("incoming_root") / batch_id, data_root, temporal_root, data_end):
+        with _roots(
+            config.root("incoming_root") / batch_id,
+            data_root,
+            temporal_root,
+            data_end,
+            label_fit_policy=config.label_fit_policy,
+            time_train=config.time_train,
+            time_valid=config.time_valid,
+            time_test=config.time_test,
+        ):
             canonical = data_artifact_path("canonical", config.domain, project_root=PROJECT_ROOT)
             status.transition("TRAINING", data_end_at=data_end.isoformat() if data_end is not None else None)
             loader = _interactions_loader(canonical, data_end, status.log)
@@ -1599,15 +1643,29 @@ def run_retrain_batch(
                 errors="coerce",
             ).max()
             try:
+                feature_recent_hours, feature_long_hours = config.feature_window_hours
+                status.log(
+                    "historical_feature_contract",
+                    schema_version=2,
+                    feature_recent_hours=feature_recent_hours,
+                    feature_long_hours=feature_long_hours,
+                )
                 status.log("scorer_training", scorer="rule", status="started")
                 rule_model = train_rule_scorer(
-                    canonical, loader, backend=config.gbdt_backend, device=config.execution_device
+                    canonical,
+                    loader,
+                    backend=config.gbdt_backend,
+                    device=config.execution_device,
+                    feature_recent_hours=feature_recent_hours,
+                    feature_long_hours=feature_long_hours,
                 )
                 status.log("scorer_training", scorer="rule", status="completed")
                 status.log("scorer_training", scorer="content", status="started")
                 content_model = train_content_scorer(
                     canonical, pd.Timestamp(serving_cutoff), loader,
                     backend=config.gbdt_backend, device=config.execution_device,
+                    feature_recent_hours=feature_recent_hours,
+                    feature_long_hours=feature_long_hours,
                 )
                 status.log("scorer_training", scorer="content", status="completed")
                 fcn_dirs = {}

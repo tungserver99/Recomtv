@@ -158,6 +158,29 @@ def test_batch_config_defaults_keep_legacy_training_windows(tmp_path):
     assert legacy.profile_selection == "active_mapped"
     assert legacy.prepare_watch_mode == "full"
     assert legacy.label_fit_policy == "legacy_20d"
+    assert legacy.feature_window_hours == (24, 120)
+
+
+def test_feature_windows_follow_temporal_config_and_allow_explicit_hours(tmp_path):
+    roots = {name: str(tmp_path) for name in ("incoming_root", "work_root", "delivery_root", "model_registry")}
+    config = BatchConfig(**roots, time_train=72, time_valid=72, time_test=24)
+    assert config.feature_window_hours == (72, 312)
+
+    configured = BatchConfig(
+        **roots,
+        time_train=72,
+        time_valid=72,
+        time_test=24,
+        feature_recent_hours=36,
+        feature_long_hours=240,
+    )
+    assert configured.feature_window_hours == (36, 240)
+
+
+def test_feature_long_window_must_exceed_recent(tmp_path):
+    roots = {name: str(tmp_path) for name in ("incoming_root", "work_root", "delivery_root", "model_registry")}
+    with pytest.raises(BatchError, match="feature_long_hours must exceed"):
+        BatchConfig(**roots, feature_recent_hours=48, feature_long_hours=48)
     recent = BatchConfig(**roots, time_train=240, time_valid=24, time_test=24,
                          prepare_watch_mode="recent", prepare_watch_lookback_days=32)
     assert recent.time_valid == 24

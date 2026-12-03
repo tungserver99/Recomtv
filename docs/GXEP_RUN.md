@@ -50,7 +50,8 @@ No converter is run by Prepare Data.
 Use `configs/batch.gxep.flex.test.json` for an isolated recent-history run. The legacy
 temporal layout has three Train windows, Validation, and Test. With
 `time_train=72`, `time_valid=24`, and `time_test=24`, the four pre-Test windows
-cover 10 days. Prepare reads a configured 30-day recent history for warm-up.
+cover 10 days. Prepare reads the configured temporal span plus only an explicitly
+configured warm-up; feature horizons do not expand the Prepare range.
 Set the same explicit cutoff on each command.
 `run-retrain` performs the Quality Gate and promotion, and `run-inference` publishes
 the client files.
@@ -67,14 +68,16 @@ to evaluate. Keep it identical for Prepare, Retrain, and Inference.
 
 ## Production demo with configurable five-window training
 
-`configs/batch.gxep.production.demo.json` is isolated under
-`data/gxep_production_demo/`. It uses `time_train=72`, `time_valid=72`, and
+`configs/batch.gxep.production.demo.json` uses isolated work/model roots under
+`data/gxep_production_demo_dynamic/` and delivery under `data/gxep_demo_delivery/`.
+It uses `time_train=72`, `time_valid=72`, and
 `time_test=24`; the temporal windows span 312 hours and remain the usual
-`train_1`, `train_2`, `train_3`, `validation`, `test` sequence. The unchanged
-`pop_30d_log` feature needs up to 720 hours of prior warm-up before the earliest
-Train cutoff, so this demo explicitly requests 720 warm-up hours. Prepare thus
-selects 1032 event-time hours, plus the configured one-day partition safety pad;
-the exact event-time filter still enforces the requested interval.
+`train_1`, `train_2`, `train_3`, `validation`, `test` sequence. It uses recent
+Prepare with zero warm-up, so the exact event-time selection is 312 hours. By
+default, scorer features use a 72-hour recent window and a 312-hour long window;
+the windows are clipped to rows available at each cutoff. Cumulative features
+use all prepared history up to that cutoff. Label fitting uses `pre_test` so its
+cutoff follows the configured Test window.
 
 ```bash
 python -m recsys_vnpt.batch_cli prepare-data --config configs/batch.gxep.production.demo.json --batch-id data_new_test --data-end-at "2025-02-20T23:59:10+07:00"
@@ -83,5 +86,7 @@ python -m recsys_vnpt.batch_cli run-inference --config configs/batch.gxep.produc
 ```
 
 `run-retrain` runs evaluation, Quality Gate, and promotion. Change the three
-window values in the demo config to resize the temporal span; the Prepare horizon
-is derived from those values and the explicit warm-up setting.
+window values in the demo config to resize both the temporal span and default
+feature windows. `feature_recent_hours` and `feature_long_hours` can override
+the feature windows without widening Prepare. Existing bundles with the fixed
+30/90-day feature schema require Retrain before production Inference.

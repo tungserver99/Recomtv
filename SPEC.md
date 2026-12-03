@@ -429,16 +429,25 @@ nội dung thuộc phạm vi. `duration` là số giây trong log; tuổi của 
 (cutoff − `create_date`) tính theo ngày. Một dòng log được tính cho mọi rule chứa
 nội dung của nó. Giá trị thiếu hoặc vô hạn thành 0, kiểu float32.
 
+Production resolves `feature_recent_hours` and `feature_long_hours` from the
+deployment config. When omitted, recent defaults to `time_train` and long to
+the configured temporal span. Both windows are clipped naturally to rows
+available in the prepared dataset; they never request extra Prepare history.
+The cumulative features still use every prepared row at or before cutoff.
+Direct scorer calls in the separate research/checkpoint-selection workflow,
+which do not pass a production config, retain the previous numeric 30/90-day
+defaults so historical evaluation results are not silently redefined.
+
 | Feature | Định nghĩa |
 |---|---|
 | `rule_index` | mã rule, categorical |
 | `historical_rule_events` | số dòng log của profile trên nội dung thuộc rule |
 | `historical_rule_unique_contents` | số nội dung khác nhau của rule mà profile đã xem |
 | `historical_rule_watch_seconds` | tổng `duration` của các dòng đó |
-| `historical_rule_events_30d` | số dòng trong 30 ngày trước cutoff |
-| `historical_rule_events_90d` | số dòng trong 90 ngày trước cutoff |
-| `historical_rule_watch_seconds_30d` | tổng `duration` trong 30 ngày |
-| `historical_rule_watch_seconds_90d` | tổng `duration` trong 90 ngày |
+| `historical_rule_events_recent` | số dòng trong `feature_recent_hours` trước cutoff |
+| `historical_rule_events_long` | số dòng trong `feature_long_hours` trước cutoff |
+| `historical_rule_watch_seconds_recent` | tổng `duration` trong khoảng recent |
+| `historical_rule_watch_seconds_long` | tổng `duration` trong khoảng long |
 | `historical_rule_recency_days` | số ngày từ lần xem gần nhất trong rule; chưa từng xem = 3650 |
 | `historical_profile_events` | tổng số dòng log của profile trên nội dung thuộc phạm vi |
 | `historical_profile_unique_contents` | số nội dung khác nhau profile đã xem |
@@ -538,10 +547,13 @@ trong phạm vi và df là số nội dung mang tag đó.
 Lịch sử ở đây là các dòng log ≤ cutoff trên nội dung thuộc phạm vi; mỗi dòng tính
 là 1, không dùng `duration`.
 
+`feature_recent_hours` defines the bounded popularity feature; `pop_all_log`
+continues to use all prepared history up to each cutoff.
+
 | Feature | Định nghĩa |
 |---|---|
 | `pop_all_log` | log1p(số dòng log của nội dung đến cutoff) |
-| `pop_30d_log` | log1p(số dòng log của nội dung trong 30 ngày trước cutoff) |
+| `pop_recent_log` | log1p(số dòng log của nội dung trong `feature_recent_hours` trước cutoff) |
 | `content_duration_log` | log1p(`content_duration`) |
 | `content_publish_year` | `content_publish_year` |
 | `total_episode_log` | log1p(`total_episode`) |

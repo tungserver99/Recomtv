@@ -16,20 +16,28 @@ import numpy as np
 import pandas as pd
 
 from recsys_vnpt.canonical import select_content_metadata_as_of
+from recsys_vnpt.feature_history import (
+    LEGACY_RESEARCH_FEATURE_LONG_HOURS,
+    LEGACY_RESEARCH_FEATURE_RECENT_HOURS,
+    resolve_feature_window_hours,
+)
 from recsys_vnpt.gbdt import head_device, make_head
 from recsys_vnpt.temporal import load_temporal_windows, temporal_artifact_root
 
 
 GAIN_COLUMNS = ("completion_gain", "watch_time_gain")
+FEATURE_SCHEMA_VERSION = 2
+# Direct non-production scorer callers retain their historical training
+# behavior. The production batch path always supplies horizons from config.
 FEATURE_COLUMNS = (
     "rule_index",
     "historical_rule_events",
     "historical_rule_unique_contents",
     "historical_rule_watch_seconds",
-    "historical_rule_events_30d",
-    "historical_rule_events_90d",
-    "historical_rule_watch_seconds_30d",
-    "historical_rule_watch_seconds_90d",
+    "historical_rule_events_recent",
+    "historical_rule_events_long",
+    "historical_rule_watch_seconds_recent",
+    "historical_rule_watch_seconds_long",
     "historical_rule_recency_days",
     "historical_profile_events",
     "historical_profile_unique_contents",
@@ -151,6 +159,9 @@ def rule_history(
     interactions: pd.DataFrame,
     cutoff: pd.Timestamp,
     membership: pd.DataFrame,
+    *,
+    recent_hours: int = LEGACY_RESEARCH_FEATURE_RECENT_HOURS,
+    long_hours: int = LEGACY_RESEARCH_FEATURE_LONG_HOURS,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Pre-cutoff events on rule content, and each rule's share of all of them.
 
@@ -173,10 +184,14 @@ def rule_history(
     history["_age_days"] = (
         (cutoff - history["_event_time"]).dt.total_seconds() / 86400.0
     ).clip(lower=0.0)
-    history["_recent_30"] = history["_age_days"].le(30).astype("int8")
-    history["_recent_90"] = history["_age_days"].le(90).astype("int8")
-    history["_duration_30"] = history["duration"] * history["_recent_30"]
-    history["_duration_90"] = history["duration"] * history["_recent_90"]
+    recent_hours, long_hours = resolve_feature_window_hours(
+        recent_hours, 1, 1, recent_hours, long_hours
+    )
+    age_hours = history["_age_days"] * 24.0
+    history["_recent"] = age_hours.le(recent_hours).astype("int8")
+    history["_long"] = age_hours.le(long_hours).astype("int8")
+    history["_duration_recent"] = history["duration"] * history["_recent"]
+    history["_duration_long"] = history["duration"] * history["_long"]
 
     expanded_all = history.merge(membership, on="content_id", how="inner")
     global_rule = (
@@ -204,6 +219,9 @@ def history_features(
     membership: pd.DataFrame,
     rules: pd.DataFrame,
     prepared: tuple[pd.DataFrame, pd.DataFrame] | None = None,
+    *,
+    recent_hours: int = LEGACY_RESEARCH_FEATURE_RECENT_HOURS,
+    long_hours: int = LEGACY_RESEARCH_FEATURE_LONG_HOURS,
 ) -> pd.DataFrame:
     """One row per (profile, eligible rule) with the scorer's input features.
 
@@ -213,7 +231,10 @@ def history_features(
     history, global_rule = (
         prepared
         if prepared is not None
-        else rule_history(interactions, cutoff, membership)
+        else rule_history(
+            interactions, cutoff, membership,
+            recent_hours=recent_hours, long_hours=long_hours,
+        )
     )
 
     requested = history[history["profile_id"].isin(profile_ids)].copy()
@@ -233,10 +254,10 @@ def history_features(
             historical_rule_events=("content_id", "size"),
             historical_rule_unique_contents=("content_id", "nunique"),
             historical_rule_watch_seconds=("duration", "sum"),
-            historical_rule_events_30d=("_recent_30", "sum"),
-            historical_rule_events_90d=("_recent_90", "sum"),
-            historical_rule_watch_seconds_30d=("_duration_30", "sum"),
-            historical_rule_watch_seconds_90d=("_duration_90", "sum"),
+            historical_rule_events_recent=("_recent", "sum"),
+            historical_rule_events_long=("_long", "sum"),
+            historical_rule_watch_seconds_recent=("_duration_recent", "sum"),
+            historical_rule_watch_seconds_long=("_duration_long", "sum"),
             historical_rule_recency_days=("_age_days", "min"),
         )
         .reset_index(drop=True)
@@ -298,6 +319,8 @@ class RuleScorerModel:
     heads: dict[str, Any]
     rule_index: pd.DataFrame
     metrics: dict[str, Any]
+    feature_recent_hours: int | None = None
+    feature_long_hours: int | None = None
 
 
 @dataclass(frozen=True)
@@ -363,6 +386,8 @@ def fit_rule_scorer(
     l2_regularization: float = 1.0,
     backend: str = "sklearn",
     device: str = "auto",
+    feature_recent_hours: int = LEGACY_RESEARCH_FEATURE_RECENT_HOURS,
+    feature_long_hours: int = LEGACY_RESEARCH_FEATURE_LONG_HOURS,
 ) -> RuleScorerModel:
     """Fit both gain heads on the temporal windows."""
     event_times = pd.to_datetime(interactions["create_date"], errors="coerce")
@@ -394,6 +419,8 @@ def fit_rule_scorer(
             targets["profile_id"],
             window_membership,
             window_rules,
+            recent_hours=feature_recent_hours,
+            long_hours=feature_long_hours,
         )
         part = features.merge(
             targets[["profile_id", "rule_id", *GAIN_COLUMNS]],
@@ -454,6 +481,8 @@ def fit_rule_scorer(
     return RuleScorerModel(
         heads=heads,
         rule_index=rule_index,
+        feature_recent_hours=feature_recent_hours,
+        feature_long_hours=feature_long_hours,
         metrics={
             "rule_scorer_backend": backend,
             "rule_scorer_device": head_device(next(iter(heads.values()))),
@@ -461,6 +490,9 @@ def fit_rule_scorer(
             "rule_scorer_training_windows": [w.name for w in windows],
             "rule_scorer_training_rows": int(len(training)),
             "rule_scorer_feature_columns": list(FEATURE_COLUMNS),
+            "feature_schema_version": FEATURE_SCHEMA_VERSION,
+            "feature_recent_hours": feature_recent_hours,
+            "feature_long_hours": feature_long_hours,
             "rule_scorer_fit": fit_metrics,
         },
     )
@@ -470,6 +502,8 @@ def train_rule_scorer(
     canonical: Path,
     interactions_loader: Callable[[set[str], list[str]], pd.DataFrame],
     evaluation_split: str = "test",
+    feature_recent_hours: int = LEGACY_RESEARCH_FEATURE_RECENT_HOURS,
+    feature_long_hours: int = LEGACY_RESEARCH_FEATURE_LONG_HOURS,
     **fit_parameters: Any,
 ) -> RuleScorerModel:
     """Fit a scorer from the canonical artifacts alone, for persisting."""
@@ -484,7 +518,10 @@ def train_rule_scorer(
     content_ids = set().union(*(scope[3] for scope in window_scopes.values()))
     interactions = interactions_loader(content_ids, INTERACTION_COLUMNS)
     return fit_rule_scorer(
-        canonical, interactions, windows, window_scopes, rule_index, **fit_parameters
+        canonical, interactions, windows, window_scopes, rule_index,
+        feature_recent_hours=feature_recent_hours,
+        feature_long_hours=feature_long_hours,
+        **fit_parameters,
     )
 
 
@@ -514,7 +551,11 @@ def rule_serving_scope(
         rules=rules,
         metrics=metrics,
         interactions=interactions,
-        history=rule_history(interactions, cutoff, membership),
+        history=rule_history(
+            interactions, cutoff, membership,
+            recent_hours=(getattr(model, "feature_recent_hours", None) or LEGACY_RESEARCH_FEATURE_RECENT_HOURS),
+            long_hours=(getattr(model, "feature_long_hours", None) or LEGACY_RESEARCH_FEATURE_LONG_HOURS),
+        ),
     )
 
 
@@ -535,6 +576,8 @@ def apply_rule_scorer(
         scope.membership,
         scope.rules,
         prepared=scope.history,
+        recent_hours=(getattr(model, "feature_recent_hours", None) or LEGACY_RESEARCH_FEATURE_RECENT_HOURS),
+        long_hours=(getattr(model, "feature_long_hours", None) or LEGACY_RESEARCH_FEATURE_LONG_HOURS),
     )
     x_serving = features[list(FEATURE_COLUMNS)].to_numpy(dtype=np.float32)
     # Chunked predict caps sklearn's float64 conversion buffer; full-frame

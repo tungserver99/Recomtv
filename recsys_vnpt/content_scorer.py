@@ -22,11 +22,16 @@ import pandas as pd
 from scipy import sparse
 
 from recsys_vnpt.gbdt import head_device, make_head
+from recsys_vnpt.feature_history import (
+    LEGACY_RESEARCH_FEATURE_RECENT_HOURS,
+    LEGACY_RESEARCH_FEATURE_LONG_HOURS,
+)
 from recsys_vnpt.orderings import reciprocal_rank, rrf_fuse
 from recsys_vnpt.temporal import load_temporal_windows, temporal_artifact_root
 
 
 GAIN_COLUMNS = ("completion_gain", "watch_time_gain")
+FEATURE_SCHEMA_VERSION = 2
 
 CATEGORICAL_FEATURES = (
     "type_index",
@@ -37,7 +42,7 @@ CATEGORICAL_FEATURES = (
 
 FEATURE_COLUMNS = (
     "pop_all_log",
-    "pop_30d_log",
+    "pop_recent_log",
     "content_duration_log",
     "content_publish_year",
     "total_episode_log",
@@ -259,9 +264,15 @@ def _tag_tables(
 
 
 def popularity_at(
-    interactions: pd.DataFrame, cutoff: pd.Timestamp, scope: ContentScope
+    interactions: pd.DataFrame,
+    cutoff: pd.Timestamp,
+    scope: ContentScope,
+    *,
+    recent_hours: int = LEGACY_RESEARCH_FEATURE_RECENT_HOURS,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Event counts per content over all history and the trailing 30 days."""
+    """Event counts per content over accumulated and configured recent history."""
+    if isinstance(recent_hours, bool) or not isinstance(recent_hours, int) or recent_hours <= 0:
+        raise ValueError("recent_hours must be a positive integer")
     history = interactions[
         pd.to_datetime(interactions["create_date"], errors="coerce").le(cutoff)
     ]
@@ -272,7 +283,7 @@ def popularity_at(
     ).astype(np.float32)
     recent_mask = valid & pd.to_datetime(
         history["create_date"], errors="coerce"
-    ).gt(cutoff - pd.Timedelta(days=30))
+    ).gt(cutoff - pd.Timedelta(hours=recent_hours))
     recent = np.bincount(
         positions[recent_mask].to_numpy(dtype=np.int64), minlength=scope.size
     ).astype(np.float32)
@@ -566,7 +577,7 @@ def gather_pair_features(
     static = scope.contents.iloc[pair_columns]
     output = pd.DataFrame(index=pairs.index)
     output["pop_all_log"] = np.log1p(popularity_all[pair_columns])
-    output["pop_30d_log"] = np.log1p(popularity_recent[pair_columns])
+    output["pop_recent_log"] = np.log1p(popularity_recent[pair_columns])
     for column in (
         "content_duration_log",
         "content_publish_year",
@@ -641,6 +652,8 @@ class ContentScorerModel:
     heads: dict[str, Any]
     level_maps: dict[str, dict[str, int]]
     metrics: dict[str, Any]
+    feature_recent_hours: int | None = None
+    feature_long_hours: int | None = None
 
 
 @dataclass(frozen=True)
@@ -700,6 +713,8 @@ def fit_content_scorer(
     l2_regularization: float = 1.0,
     backend: str = "sklearn",
     device: str = "auto",
+    feature_recent_hours: int = LEGACY_RESEARCH_FEATURE_RECENT_HOURS,
+    feature_long_hours: int = LEGACY_RESEARCH_FEATURE_LONG_HOURS,
 ) -> ContentScorerModel:
     """Fit both gain heads on sampled pairs from the temporal windows."""
     event_times = pd.to_datetime(interactions["create_date"], errors="coerce")
@@ -726,7 +741,8 @@ def fit_content_scorer(
         if positives.empty:
             continue
         popularity_all, popularity_recent = popularity_at(
-            interactions, window.history_end, scope
+            interactions, window.history_end, scope,
+            recent_hours=feature_recent_hours,
         )
         bands = popularity_bands(popularity_all)
         pairs, counters = sample_training_pairs(
@@ -804,12 +820,17 @@ def fit_content_scorer(
     return ContentScorerModel(
         heads=heads,
         level_maps=level_maps,
+        feature_recent_hours=feature_recent_hours,
+        feature_long_hours=feature_long_hours,
         metrics={
             "content_scorer_backend": backend,
             "content_scorer_device": head_device(next(iter(heads.values()))),
             "content_scorer_training_windows": [w.name for w in windows],
             "content_scorer_training_rows": int(len(training)),
             "content_scorer_feature_columns": list(FEATURE_COLUMNS),
+            "feature_schema_version": FEATURE_SCHEMA_VERSION,
+            "feature_recent_hours": feature_recent_hours,
+            "feature_long_hours": feature_long_hours,
             "content_scorer_fit": fit_metrics,
             "content_scorer_negative_ratio": int(negative_ratio),
             "content_scorer_negative_strategy": negative_strategy,
@@ -847,6 +868,8 @@ def train_content_scorer(
     cutoff: pd.Timestamp,
     interactions_loader: Callable[[set[str], list[str]], pd.DataFrame],
     evaluation_split: str = "test",
+    feature_recent_hours: int = LEGACY_RESEARCH_FEATURE_RECENT_HOURS,
+    feature_long_hours: int = LEGACY_RESEARCH_FEATURE_LONG_HOURS,
     **fit_parameters: Any,
 ) -> ContentScorerModel:
     """Fit a scorer from the canonical artifacts alone, for persisting.
@@ -862,7 +885,10 @@ def train_content_scorer(
     content_ids = set().union(*(scope.index for scope in window_scopes.values()))
     interactions = interactions_loader(content_ids, INTERACTION_COLUMNS)
     return fit_content_scorer(
-        canonical, interactions, windows, window_scopes, level_maps, **fit_parameters
+        canonical, interactions, windows, window_scopes, level_maps,
+        feature_recent_hours=feature_recent_hours,
+        feature_long_hours=feature_long_hours,
+        **fit_parameters,
     )
 
 
@@ -878,7 +904,12 @@ def content_serving_scope(
         canonical, cutoff, _normal_membership(canonical), model.level_maps
     )
     interactions = interactions_loader(set(scope.index), INTERACTION_COLUMNS)
-    popularity_all, popularity_recent = popularity_at(interactions, cutoff, scope)
+    popularity_all, popularity_recent = popularity_at(
+        interactions,
+        cutoff,
+        scope,
+        recent_hours=(getattr(model, "feature_recent_hours", None) or LEGACY_RESEARCH_FEATURE_RECENT_HOURS),
+    )
     return ContentServingScope(
         cutoff=cutoff,
         scope=scope,

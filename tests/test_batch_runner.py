@@ -43,6 +43,8 @@ def _delivered(config) -> dict:
 
 def test_explicit_model_bundle_is_verified_without_reading_promotion_pointer(tmp_path, monkeypatch):
     from types import SimpleNamespace
+    from recsys_vnpt.content_scorer import FEATURE_COLUMNS as CONTENT_FEATURE_COLUMNS
+    from recsys_vnpt.rule_scorer import FEATURE_COLUMNS as RULE_FEATURE_COLUMNS
 
     bundle = tmp_path / "models" / "bundle-42"
     bundle.mkdir(parents=True)
@@ -50,6 +52,13 @@ def test_explicit_model_bundle_is_verified_without_reading_promotion_pointer(tmp
         "bundle_id": "bundle-42",
         "data_end_at": "2025-02-14T00:00:00",
         "serving_cutoff": "2025-02-14T00:00:00",
+        "historical_feature_contract": {
+            "schema_version": 2,
+            "feature_recent_hours": 24,
+            "feature_long_hours": 120,
+            "rule_feature_columns": list(RULE_FEATURE_COLUMNS),
+            "content_feature_columns": list(CONTENT_FEATURE_COLUMNS),
+        },
     }
     monkeypatch.setattr(runner, "load_bundle", lambda path: (None, None, manifest))
     monkeypatch.setattr(runner, "load_bundle_fcn", lambda path, families, device="auto": {})
@@ -57,6 +66,7 @@ def test_explicit_model_bundle_is_verified_without_reading_promotion_pointer(tmp
     config = SimpleNamespace(
         uses_learned_scorers=True,
         execution_device="auto",
+        feature_window_hours=(24, 120),
         ordering=SimpleNamespace(fcn_families=()),
         root=lambda name: (_ for _ in ()).throw(AssertionError("promotion registry should not be read")),
     )
@@ -68,6 +78,55 @@ def test_explicit_model_bundle_is_verified_without_reading_promotion_pointer(tmp
     assert info["model_sha256"] == "sha256-bundle-42"
     assert info["model_source"] == "explicit"
     assert info["model_path"] == str(bundle.resolve())
+
+
+def test_manual_temporal_rebuild_receives_deployment_window_and_label_policy(tmp_path, monkeypatch):
+    import os
+    from recsys_vnpt.batch_runner import _roots
+
+    monkeypatch.setenv("RECSYS_VNPT_LABEL_FIT_POLICY", "legacy_20d")
+    names = (
+        "RECSYS_VNPT_LABEL_FIT_POLICY",
+        "RECSYS_VNPT_TIME_TRAIN",
+        "RECSYS_VNPT_TIME_VALID",
+        "RECSYS_VNPT_TIME_TEST",
+    )
+    for name in names[1:]:
+        monkeypatch.delenv(name, raising=False)
+    with _roots(
+        tmp_path / "incoming",
+        tmp_path / "data",
+        label_fit_policy="pre_test",
+        time_train=72,
+        time_valid=72,
+        time_test=24,
+    ):
+        assert [os.environ[name] for name in names] == [
+            "pre_test", "72", "72", "24"
+        ]
+    assert os.environ["RECSYS_VNPT_LABEL_FIT_POLICY"] == "legacy_20d"
+    for name in names[1:]:
+        assert name not in os.environ
+
+
+def test_model_historical_horizons_must_match_deployment_config():
+    from types import SimpleNamespace
+
+    from recsys_vnpt.rule_scorer import FEATURE_COLUMNS as RULE_FEATURE_COLUMNS
+    from recsys_vnpt.content_scorer import FEATURE_COLUMNS as CONTENT_FEATURE_COLUMNS
+
+    manifest = {
+        "historical_feature_contract": {
+            "schema_version": 2,
+            "feature_recent_hours": 72,
+            "feature_long_hours": 312,
+            "rule_feature_columns": list(RULE_FEATURE_COLUMNS),
+            "content_feature_columns": list(CONTENT_FEATURE_COLUMNS),
+        }
+    }
+    config = SimpleNamespace(feature_window_hours=(72, 240))
+    with pytest.raises(runner.BundleError, match="do not match deployment config"):
+        runner._require_config_feature_contract(config, manifest)
 
 
 def test_retrain_resolves_canonical_path_inside_prepared_data_root(tmp_path, monkeypatch):

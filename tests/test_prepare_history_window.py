@@ -23,7 +23,28 @@ def test_prepare_history_is_temporal_span_plus_explicit_feature_warmup(tmp_path)
     assert required_prepare_history_hours(config) == 44
 
 
-def test_production_demo_config_uses_flexible_temporal_values_and_popularity_warmup():
+def test_feature_horizons_do_not_expand_recent_prepare_history(tmp_path):
+    from recsys_vnpt.batch_contracts import BatchConfig
+
+    roots = {name: str(tmp_path / name) for name in (
+        "incoming_root", "work_root", "delivery_root", "model_registry"
+    )}
+    config = BatchConfig(
+        **roots,
+        time_train=72,
+        time_valid=72,
+        time_test=24,
+        prepare_watch_mode="recent",
+        prepare_feature_warmup_hours=0,
+        feature_recent_hours=72,
+        feature_long_hours=900,
+    )
+
+    assert config.feature_window_hours == (72, 900)
+    assert required_prepare_history_hours(config) == 312
+
+
+def test_production_demo_config_uses_temporal_span_without_implicit_feature_warmup():
     config_path = Path("configs/batch.gxep.production.demo.json")
     config = load_config(config_path)
 
@@ -40,5 +61,21 @@ def test_production_demo_config_uses_flexible_temporal_values_and_popularity_war
         for window in windows
     )
     assert abs(actual_window_ns - 312 * 3600 * 1_000_000_000) <= 10
-    assert config.prepare_feature_warmup_hours == 720
-    assert required_prepare_history_hours(config) == 1032
+    assert config.prepare_watch_mode == "recent"
+    assert config.prepare_feature_warmup_hours == 0
+    assert config.label_fit_policy == "pre_test"
+    assert config.feature_window_hours == (72, 312)
+    assert required_prepare_history_hours(config) == 312
+
+
+def test_production_demo_delivery_stage_fits_legacy_windows_path_limit():
+    from recsys_vnpt.export import production_output_names
+
+    config = load_config(Path("configs/batch.gxep.production.demo.json"))
+    generation = (
+        f".data_new_test_{'f' * 32}_20261203T045954Z.stage"
+    )
+    homepage = production_output_names("all", "20261201")["homepage"]
+    output_path = config.root("delivery_root") / "generations" / generation / homepage
+
+    assert len(str(output_path)) < 260

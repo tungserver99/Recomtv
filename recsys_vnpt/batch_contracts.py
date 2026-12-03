@@ -18,6 +18,7 @@ from typing import Any, Callable
 
 from recsys_vnpt.gbdt import GBDT_BACKENDS, GBDT_DEVICES
 from recsys_vnpt.data_sources import detect_data_format_from_names
+from recsys_vnpt.feature_history import resolve_feature_window_hours
 from recsys_vnpt.orderings import OrderingConfig, expand_combination
 from recsys_vnpt.rule_assembly import PAGE_DEDUP_POLICIES, RuleAssemblyConfig
 from recsys_vnpt.runtime import atomic_write_text
@@ -88,6 +89,8 @@ class BatchConfig:
     time_train: int = 24
     time_valid: int = 24
     time_test: int = 24
+    feature_recent_hours: int | None = None
+    feature_long_hours: int | None = None
     input_wait_seconds: int = 3600
     poll_seconds: int = 30
     min_free_bytes: int = 10 * 1024**3
@@ -207,6 +210,23 @@ class BatchConfig:
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
                 problems.append(f"{name} must be a positive integer")
+        for name in ("feature_recent_hours", "feature_long_hours"):
+            value = getattr(self, name)
+            if value is not None and (
+                isinstance(value, bool) or not isinstance(value, int) or value <= 0
+            ):
+                problems.append(f"{name} must be a positive integer or null")
+        if not problems:
+            try:
+                resolve_feature_window_hours(
+                    self.time_train,
+                    self.time_valid,
+                    self.time_test,
+                    self.feature_recent_hours,
+                    self.feature_long_hours,
+                )
+            except ValueError as error:
+                problems.append(str(error))
         if self.num_shards < 1 or self.workers < 1 or self.prepare_workers < 1:
             problems.append("num_shards, workers and prepare_workers must be positive")
         if self.shard_retries < 0:
@@ -274,6 +294,16 @@ class BatchConfig:
         ``gbdt_device`` keep that selection until they add ``device``.
         """
         return self.device or self.gbdt_device or "cuda"
+
+    @property
+    def feature_window_hours(self) -> tuple[int, int]:
+        return resolve_feature_window_hours(
+            self.time_train,
+            self.time_valid,
+            self.time_test,
+            self.feature_recent_hours,
+            self.feature_long_hours,
+        )
 
     @property
     def assembly(self) -> RuleAssemblyConfig:

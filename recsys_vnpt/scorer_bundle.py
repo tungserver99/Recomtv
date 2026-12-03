@@ -22,9 +22,17 @@ import numpy as np
 import pandas as pd
 import sklearn
 
-from recsys_vnpt.content_scorer import ContentScorerModel
+from recsys_vnpt.content_scorer import (
+    FEATURE_COLUMNS as CONTENT_FEATURE_COLUMNS,
+    FEATURE_SCHEMA_VERSION as CONTENT_FEATURE_SCHEMA_VERSION,
+    ContentScorerModel,
+)
 from recsys_vnpt.orderings import FcnModel, load_fcn_models
-from recsys_vnpt.rule_scorer import RuleScorerModel
+from recsys_vnpt.rule_scorer import (
+    FEATURE_COLUMNS as RULE_FEATURE_COLUMNS,
+    FEATURE_SCHEMA_VERSION as RULE_FEATURE_SCHEMA_VERSION,
+    RuleScorerModel,
+)
 from recsys_vnpt.runtime import atomic_write_text
 from recsys_vnpt.source_manifest import sha256_file, stable_hash
 
@@ -74,6 +82,25 @@ def save_bundle(
     ``fcn_dirs`` maps an FCN family to the directory its training wrote; the
     checkpoint and contract are copied in and recorded by file metadata."""
     root = Path(models_root)
+    feature_hours = (
+        rule_model.feature_recent_hours,
+        rule_model.feature_long_hours,
+    )
+    if feature_hours != (
+        content_model.feature_recent_hours,
+        content_model.feature_long_hours,
+    ):
+        raise BundleError("Rule and Content scorer feature horizons do not match")
+    recent_hours, long_hours = feature_hours
+    if (
+        isinstance(recent_hours, bool)
+        or not isinstance(recent_hours, int)
+        or isinstance(long_hours, bool)
+        or not isinstance(long_hours, int)
+        or recent_hours <= 0
+        or long_hours <= recent_hours
+    ):
+        raise BundleError("scorer bundle requires valid recent/long feature horizons; retrain the scorers")
     root.mkdir(parents=True, exist_ok=True)
     created = datetime.now(timezone.utc)
     stage = root / f".{uuid.uuid4().hex}.stage"
@@ -111,6 +138,15 @@ def save_bundle(
             "libraries": libraries,
             "rule_scorer": rule_model.metrics,
             "content_scorer": content_model.metrics,
+            "historical_feature_contract": {
+                "schema_version": max(
+                    RULE_FEATURE_SCHEMA_VERSION, CONTENT_FEATURE_SCHEMA_VERSION
+                ),
+                "feature_recent_hours": recent_hours,
+                "feature_long_hours": long_hours,
+                "rule_feature_columns": list(RULE_FEATURE_COLUMNS),
+                "content_feature_columns": list(CONTENT_FEATURE_COLUMNS),
+            },
             **metadata,
         }
         (stage / MANIFEST_FILE).write_text(
@@ -133,6 +169,41 @@ def read_bundle_manifest(bundle: str | Path) -> dict[str, Any]:
     if manifest.get("schema_version") != BUNDLE_SCHEMA_VERSION:
         raise BundleError(f"unsupported bundle schema: {manifest.get('schema_version')}")
     return manifest
+
+
+def require_dynamic_feature_contract(manifest: dict[str, Any]) -> dict[str, Any]:
+    """Require the current production history feature schema and horizons."""
+    contract = manifest.get("historical_feature_contract")
+    if not isinstance(contract, dict):
+        raise BundleError(
+            "model bundle uses the legacy fixed 30/90-day feature schema; "
+            "run run-retrain with the current production config before inference"
+        )
+    if contract.get("schema_version") != max(
+        RULE_FEATURE_SCHEMA_VERSION, CONTENT_FEATURE_SCHEMA_VERSION
+    ):
+        raise BundleError(
+            "model bundle has an unsupported historical feature schema; "
+            "run run-retrain with the current production config"
+        )
+    if contract.get("rule_feature_columns") != list(RULE_FEATURE_COLUMNS) or contract.get(
+        "content_feature_columns"
+    ) != list(CONTENT_FEATURE_COLUMNS):
+        raise BundleError(
+            "model bundle feature columns do not match this code; retrain the production scorers"
+        )
+    recent = contract.get("feature_recent_hours")
+    long = contract.get("feature_long_hours")
+    if (
+        isinstance(recent, bool)
+        or not isinstance(recent, int)
+        or isinstance(long, bool)
+        or not isinstance(long, int)
+        or recent <= 0
+        or long <= recent
+    ):
+        raise BundleError("model bundle has invalid historical feature horizons; retrain the production scorers")
+    return contract
 
 
 def load_bundle(
@@ -168,6 +239,18 @@ def load_bundle(
             f"has {_xgboost_version()}; retrain under the serving environment"
         )
     payload = joblib.load(model_path)
+    contract = manifest.get("historical_feature_contract")
+    if contract is not None:
+        require_dynamic_feature_contract(manifest)
+        for name in ("rule", "content"):
+            model = payload[name]
+            if (
+                getattr(model, "feature_recent_hours", None)
+                != contract["feature_recent_hours"]
+                or getattr(model, "feature_long_hours", None)
+                != contract["feature_long_hours"]
+            ):
+                raise BundleError(f"{name} scorer payload does not match its feature contract")
     return payload["rule"], payload["content"], manifest
 
 
