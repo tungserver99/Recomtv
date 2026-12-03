@@ -30,7 +30,7 @@ import time
 import uuid
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextlib import contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from itertools import zip_longest
 from pathlib import Path
@@ -150,6 +150,13 @@ def _roots(
         "RECSYS_VNPT_SOURCE_ROOT", "RECSYS_VNPT_DATA_ROOT",
         "RECSYS_VNPT_TEMPORAL_ROOT", "RECSYS_VNPT_DATA_END_AT",
         "RECSYS_VNPT_WORK_ROOT", "RECSYS_VNPT_PREPARE_WORKERS",
+        "RECSYS_VNPT_WATCH_MODE", "RECSYS_VNPT_WATCH_LOOKBACK_DAYS",
+        "RECSYS_VNPT_PREPARE_HISTORY_HOURS",
+        "RECSYS_VNPT_TEMPORAL_HISTORY_HOURS", "RECSYS_VNPT_PREPARE_FEATURE_WARMUP_HOURS",
+        "RECSYS_VNPT_PREPARE_STATE_ROOT",
+        "RECSYS_VNPT_PARTITION_LATE_DAYS", "RECSYS_VNPT_PROFILE_REGISTRY",
+        "RECSYS_VNPT_PROFILE_REGISTRY_MODE", "RECSYS_VNPT_LABEL_FIT_POLICY",
+        "RECSYS_VNPT_TIME_TRAIN", "RECSYS_VNPT_TIME_VALID", "RECSYS_VNPT_TIME_TEST",
     )
     saved = {name: os.environ.get(name) for name in names}
     os.environ["RECSYS_VNPT_SOURCE_ROOT"] = str(source)
@@ -238,7 +245,36 @@ def _prepare(
 
     data_root = data_root or prepared_dataset_paths(config, manifest).artifact_root
     source = config.root("incoming_root") / manifest.batch_id
+    registry_path = config.root("work_root") / "profile_registry" / config.domain / "profile_mapping.parquet"
+    if config.prepare_watch_mode in {"recent", "reverse"}:
+        if manifest.source_format != "vnpt":
+            raise BatchError("CONFIG_INVALID", "recent watch preparation is supported only for VNPT partitioned input")
+        if config.data_end_at is None:
+            raise BatchError("CONFIG_INVALID", "recent preparation requires --data-end-at or data_end_at in config")
+    temporal_history_hours = 3 * config.time_train + config.time_valid + config.time_test
+    history_hours = required_prepare_history_hours(config)
+    prepare_state_root = config.root("work_root") / "prepare_state" / config.domain
     with _roots(source, data_root, work=config.root("work_root"), prepare_workers=config.prepare_workers):
+        os.environ["RECSYS_VNPT_WATCH_MODE"] = config.prepare_watch_mode
+        effective_history_hours = history_hours if config.prepare_watch_mode in {"recent", "reverse"} else None
+        os.environ["RECSYS_VNPT_PREPARE_HISTORY_HOURS"] = str(effective_history_hours or "")
+        os.environ["RECSYS_VNPT_TEMPORAL_HISTORY_HOURS"] = str(temporal_history_hours)
+        os.environ["RECSYS_VNPT_PREPARE_FEATURE_WARMUP_HOURS"] = str(config.prepare_feature_warmup_hours)
+        # The selector accepts either hours or days, not both. Use hours so the
+        # temporal span and any explicitly requested feature warm-up stay exact.
+        os.environ["RECSYS_VNPT_WATCH_LOOKBACK_DAYS"] = ""
+        os.environ["RECSYS_VNPT_PARTITION_LATE_DAYS"] = str(config.prepare_partition_late_days)
+        os.environ["RECSYS_VNPT_PREPARE_STATE_ROOT"] = str(prepare_state_root)
+        os.environ["RECSYS_VNPT_PROFILE_REGISTRY"] = str(registry_path)
+        os.environ["RECSYS_VNPT_PROFILE_REGISTRY_MODE"] = config.profile_registry_mode
+        os.environ["RECSYS_VNPT_LABEL_FIT_POLICY"] = config.label_fit_policy
+        os.environ["RECSYS_VNPT_TIME_TRAIN"] = str(config.time_train)
+        os.environ["RECSYS_VNPT_TIME_VALID"] = str(config.time_valid or "")
+        os.environ["RECSYS_VNPT_TIME_TEST"] = str(config.time_test)
+        if config.data_end_at:
+            from recsys_vnpt.canonical import normalize_data_end_at
+            normalize_data_end_at(config.data_end_at)  # validate while retaining the original offset below
+            os.environ["RECSYS_VNPT_DATA_END_AT"] = str(config.data_end_at)
         try:
             if progress:
                 progress("canonical_prepare", status="started", temporal=temporal)
@@ -268,6 +304,7 @@ def _prepare(
                     time_train=config.time_train,
                     time_valid=config.time_valid,
                     time_test=config.time_test,
+                    data_end_at=config.data_end_at,
                     progress_callback=progress,
                 )
                 if timings is not None:
@@ -283,6 +320,19 @@ def _prepare(
         except Exception as error:
             raise BatchError("SCHEMA_DRIFT", f"{type(error).__name__}: {error}") from error
     return data_root
+
+
+def required_prepare_history_hours(config: BatchConfig) -> int:
+    """Return the recent watch range needed by configured windows and warm-up.
+
+    The four pre-Test windows define the temporal range. A separate explicit
+    feature warm-up is added before that range; legacy lookback-days configs
+    continue to mean a total recent range, never a fixed default.
+    """
+    temporal_hours = 3 * config.time_train + config.time_valid + config.time_test
+    if config.prepare_watch_lookback_days is not None:
+        return max(temporal_hours, config.prepare_watch_lookback_days * 24)
+    return temporal_hours + config.prepare_feature_warmup_hours
 
 
 def run_prepare_data_batch(config: BatchConfig, batch_id: str) -> dict[str, Any]:
@@ -397,6 +447,79 @@ def run_prepare_data_batch(config: BatchConfig, batch_id: str) -> dict[str, Any]
     return _run(config, batch_id, "prepare", body, allow_already_done=False)
 
 
+def bootstrap_profile_registry(
+    config: BatchConfig,
+    source_config: BatchConfig,
+    batch_id: str,
+) -> dict[str, Any]:
+    """Seed the durable mapping from an already prepared canonical snapshot."""
+    import tempfile
+
+    from recsys_vnpt.batch_contracts import load_and_validate_ready
+
+    manifest = load_and_validate_ready(
+        source_config.root("incoming_root") / batch_id,
+        batch_id,
+        verify_checksums=False,
+    )
+    work_root = source_config.root("work_root").resolve()
+    prepared_dir = work_root / "prepared_datasets" / batch_id
+    candidates = []
+    for manifest_path in sorted(prepared_dir.glob("*.json")) if prepared_dir.is_dir() else ():
+        try:
+            payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        prep_config = payload.get("preparation_config", {})
+        if (payload.get("status") != "READY"
+                or payload.get("input_fingerprint") != manifest.fingerprint
+                or payload.get("batch_id") != batch_id
+                or prep_config.get("domain") != source_config.domain
+                or prep_config.get("include_behavior") != source_config.include_behavior
+                or prep_config.get("time_train") != source_config.time_train
+                or prep_config.get("time_valid") != source_config.time_valid
+                or prep_config.get("time_test") != source_config.time_test):
+            continue
+        relative = Path(str(payload.get("artifact_root", "")))
+        if relative.is_absolute() or ".." in relative.parts:
+            continue
+        artifact_root = (work_root / relative).resolve()
+        if work_root not in artifact_root.parents:
+            continue
+        candidates.append((payload.get("prepared_at", ""), manifest_path, artifact_root))
+    if not candidates:
+        raise BatchError("PREPARED_DATA_UNAVAILABLE", "no READY prepared snapshot matches this input and source config")
+    _, source_manifest_path, artifact_root = max(candidates, key=lambda item: item[0])
+    mapping_path = artifact_root / "canonical" / source_config.domain / "profile_mapping.parquet"
+    mapping = pd.read_parquet(mapping_path)
+    required = {"profile_id", "username"}
+    if not required.issubset(mapping.columns):
+        raise BatchError("PREPARED_DATA_UNAVAILABLE", f"prepared profile mapping is missing {sorted(required - set(mapping.columns))}")
+    mapping = mapping.dropna(subset=["profile_id", "username"]).copy()
+    mapping["profile_id"] = mapping["profile_id"].astype(str).str.strip()
+    mapping["username"] = mapping["username"].astype(str).str.strip()
+    mapping = mapping[mapping["profile_id"].ne("") & mapping["username"].ne("")]
+    mapping = mapping.drop_duplicates("profile_id", keep="first").reset_index(drop=True)
+    if mapping.empty:
+        raise BatchError("PREPARED_DATA_UNAVAILABLE", "prepared profile mapping is empty")
+    target = config.root("work_root") / "profile_registry" / config.domain / "profile_mapping.parquet"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(prefix="profile_mapping_", suffix=".parquet", dir=target.parent, delete=False) as handle:
+        temporary = Path(handle.name)
+    try:
+        mapping.to_parquet(temporary, index=False)
+        temporary.replace(target)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return {
+        "status": "bootstrapped",
+        "source_prepared_dataset": str(source_manifest_path),
+        "registry": str(target),
+        "profiles": len(mapping),
+        "has_member_id": "member_id" in mapping.columns,
+    }
+
+
 def sample_profiles(profile_ids: list[str], limit: int) -> list[str]:
     """The first ``limit`` profiles by SHA-256 of the id, so every run and
     machine serves the same sample; 0 keeps every profile."""
@@ -405,29 +528,100 @@ def sample_profiles(profile_ids: list[str], limit: int) -> list[str]:
     return sorted(profile_ids, key=lambda pid: hashlib.sha256(pid.encode("utf-8")).hexdigest())[:limit]
 
 
+def _content_freshness_audit(contents: pd.DataFrame, rule_content: str, cutoff) -> dict[str, Any]:
+    """Count eligible and emitted catalog items by publish-age window."""
+    end = pd.Timestamp(cutoff)
+    publish_column = next((name for name in ("publish_date", "content_publish_date") if name in contents), None)
+    publish_source = contents[publish_column] if publish_column else pd.Series(pd.NaT, index=contents.index)
+    published = pd.to_datetime(publish_source, errors="coerce")
+    if getattr(published.dt, "tz", None) is not None:
+        published = published.dt.tz_localize(None)
+    age_days = (end - published).dt.total_seconds() / 86400.0
+    valid = published.notna() & age_days.ge(0)
+    catalog_ids = contents.get("content_id", pd.Series(index=contents.index, dtype="string")).astype(str)
+    result: dict[str, Any] = {
+        "cutoff": end.isoformat(),
+        "publish_date_missing_or_invalid": int((~published.notna()).sum()),
+    }
+    emitted: list[tuple[str, str]] = []
+    for line in rule_content.splitlines():
+        if "|" not in line:
+            continue
+        profile_id, payload = line.split("|", 1)
+        for rule in payload.split(";"):
+            _, separator, items = rule.partition(",")
+            if not separator:
+                continue
+            for item in items.split("$"):
+                _, marker, content_id = item.partition("#")
+                if marker and content_id:
+                    emitted.append((profile_id, content_id))
+    output = pd.DataFrame(emitted, columns=["profile_id", "content_id"])
+    for days in (1, 7, 30):
+        eligible = valid & age_days.le(days)
+        eligible_ids = set(catalog_ids.loc[eligible])
+        rows = output[output["content_id"].isin(eligible_ids)] if not output.empty else output
+        result[f"eligible_{days}d_contents"] = int(catalog_ids.loc[eligible].nunique())
+        result[f"output_{days}d_unique_contents"] = int(rows["content_id"].nunique())
+        result[f"output_{days}d_slots"] = int(len(rows))
+        result[f"output_{days}d_profiles"] = int(rows["profile_id"].nunique())
+        result[f"output_{days}d_profile_coverage"] = (
+            int(rows["profile_id"].nunique()) / max(int(output["profile_id"].nunique()), 1)
+        )
+    family_col = "content_family" if "content_family" in contents else None
+    if family_col:
+        content_family = contents.assign(_content_id=catalog_ids).drop_duplicates("_content_id").set_index("_content_id")[family_col].astype(str).str.lower()
+        for family in ("movie", "clip", "music"):
+            family_ids = set(content_family.index[content_family.eq(family)])
+            for days in (1, 7, 30):
+                family_eligible = valid & age_days.le(days) & catalog_ids.isin(family_ids)
+                result[f"eligible_{family}_{days}d_contents"] = int(catalog_ids.loc[family_eligible].nunique())
+            family_output = output[output["content_id"].isin(family_ids)] if not output.empty else output
+            result[f"output_{family}_unique_contents"] = int(family_output["content_id"].nunique())
+            result[f"output_{family}_slots"] = int(len(family_output))
+            result[f"output_{family}_profiles"] = int(family_output["profile_id"].nunique())
+    result["output_profiles_total"] = int(output["profile_id"].nunique())
+    result["output_slots_total"] = int(len(output))
+    return result
+
+
 def _profile_ids(
     domain: str,
     data_end_at=None,
     progress_callback=None,
     data_start_at=None,
+    profile_selection: str = "active_mapped",
 ) -> list[str]:
     canonical = data_artifact_path("canonical", domain, project_root=PROJECT_ROOT)
-    from recsys_vnpt.prepare import _read_canonical_interactions
-
-    interactions = _read_canonical_interactions(
-        canonical / "interactions.parquet",
-        columns=["profile_id"],
-        data_end_at=data_end_at,
-        progress_callback=progress_callback,
-        data_start_at=data_start_at,
-    )
-    active_profiles = set(interactions["profile_id"].dropna().astype(str))
     mapped_profiles = set(
         pd.read_parquet(
             canonical / "profile_mapping.parquet", columns=["profile_id"]
         )["profile_id"].dropna().astype(str)
     )
-    return sorted(active_profiles & mapped_profiles)
+    if profile_selection == "mapped_all":
+        if progress_callback:
+            progress_callback("profile_cohort", profile_selection=profile_selection,
+                              mapped_profiles_total=len(mapped_profiles),
+                              selected_profile_count=len(mapped_profiles),
+                              active_profiles_scanned=False)
+        return sorted(mapped_profiles)
+    if profile_selection != "active_mapped":
+        raise ValueError("profile_selection must be active_mapped or mapped_all")
+    from recsys_vnpt.prepare import _read_canonical_interactions
+    interactions = _read_canonical_interactions(
+        canonical / "interactions.parquet", columns=["profile_id"],
+        data_end_at=data_end_at, progress_callback=progress_callback,
+        data_start_at=data_start_at,
+    )
+    active_profiles = set(interactions["profile_id"].dropna().astype(str))
+    selected = sorted(active_profiles & mapped_profiles)
+    if progress_callback:
+        progress_callback("profile_cohort", profile_selection=profile_selection,
+                          mapped_profiles_total=len(mapped_profiles),
+                          active_profiles_in_window=len(active_profiles),
+                          selected_profile_count=len(selected),
+                          selected_without_history=0)
+    return selected
 
 
 def _promoted(
@@ -514,6 +708,8 @@ def _serving_context(
             config.candidate_rules,
             config.reserved_per_rule,
             config.source_candidates_per_rule,
+            config.consumed_policy,
+            config.music_recommend_cooldown_hours,
         ),
         config.assembly,
         data_end_at=data_end_at,
@@ -576,8 +772,9 @@ def _run_shard(
     directory.mkdir(parents=True, exist_ok=True)
     (directory / SHARD_SUCCESS).unlink(missing_ok=True)
     pages: dict[str, dict[str, Any]] = {}
+    recommendation_metrics: dict[str, Any] = {}
     if profile_ids:
-        pages, _ = recommend_profiles(context, profile_ids)
+        pages, recommendation_metrics = recommend_profiles(context, profile_ids)
     homepage, rule_content = serialize_assembled_output(pages, config.assembly)
     validation = validate_client_output(
         homepage,
@@ -603,6 +800,11 @@ def _run_shard(
     success = {
         "identity": identity,
         "profiles": len(profile_ids),
+        "selected_with_history": len(set(map(str, profile_ids)) & set(context.interactions.get("profile_id", pd.Series(dtype=str)).dropna().astype(str))),
+        "selected_without_history": len(set(map(str, profile_ids)) - set(context.interactions.get("profile_id", pd.Series(dtype=str)).dropna().astype(str))),
+        "pages_exported": len(homepage),
+        "coldstart_fallback_profiles": int(recommendation_metrics.get("fcn_oov_fallback_profiles", 0)),
+        "recommendation_metrics": recommendation_metrics,
         "serving_cutoff": str(context.cutoff),
         "files": {
             name: {
@@ -952,7 +1154,10 @@ def run_inference_batch(
 ) -> dict[str, Any]:
     from recsys_vnpt.canonical import latest_partitioned_interaction_at, normalize_data_end_at
 
-    cutoff = normalize_data_end_at(data_end_at) if data_end_at is not None else None
+    effective_data_end_at = data_end_at if data_end_at is not None else config.data_end_at
+    cutoff = normalize_data_end_at(effective_data_end_at) if effective_data_end_at is not None else None
+    if effective_data_end_at != config.data_end_at:
+        config = replace(config, data_end_at=effective_data_end_at)
 
     def body(work: Path, status: BatchStatus) -> dict[str, Any]:
         timings: dict[str, float] = {}
@@ -1052,14 +1257,16 @@ def run_inference_batch(
                 inference_end_at,
                 status.log,
                 data_start_at=history_start_at,
+                profile_selection=config.profile_selection,
             )
-            if not profile_ids:
+            if not profile_ids and config.profile_selection == "active_mapped":
                 bounds = (
                     f"{history_start_at.isoformat()} < create_date <= {inference_end_at.isoformat()}"
                     if history_start_at is not None
                     else f"create_date <= {inference_end_at.isoformat()}"
                 )
                 raise BatchError("INFERENCE_FAILED", f"no interactions found for inference range: {bounds}")
+            mapped_profiles_total = len(profile_ids)
             profile_ids = sample_profiles(profile_ids, config.max_profiles)
             status.transition(
                 "RUNNING_SHARDS",
@@ -1085,6 +1292,14 @@ def run_inference_batch(
                 status.log, data_end_at=inference_end_at, data_start_at=history_start_at,
             )
             timings["shards_seconds"] = time.perf_counter() - stage_started
+            cohort_metrics = {
+                name: sum(int(shard.get(name, 0)) for shard in shards)
+                for name in ("selected_with_history", "selected_without_history", "pages_exported", "coldstart_fallback_profiles")
+            }
+            status.log("profile_cohort_result", **cohort_metrics,
+                       mapped_profiles_total=mapped_profiles_total,
+                       selected_profile_count=len(profile_ids),
+                       profile_selection=config.profile_selection)
 
         status.transition("MERGING")
         stage_started = time.perf_counter()
@@ -1106,6 +1321,16 @@ def run_inference_batch(
                 raise BatchError("OUTPUT_INVALID", f"hard output checks failed: {validation['failures']}")
             atomic_write_text(stage / "validation_report.json", json.dumps(validation, indent=2, sort_keys=True))
 
+            freshness = None
+            if config.content_freshness_audit:
+                canonical = data_root / "canonical" / config.domain
+                freshness = _content_freshness_audit(
+                    pd.read_parquet(canonical / "contents.parquet"),
+                    (stage / names["rule_content"]).read_text(encoding="utf-8"),
+                    inference_end_at,
+                )
+                status.log("content_freshness_audit", **freshness)
+
             status.transition("PUBLISHING")
             snapshot = commit_delivery_generation(
                 delivery,
@@ -1121,9 +1346,12 @@ def run_inference_batch(
                     **window_details,
                     "run_id": status.run_id,
                     "profiles": len(profile_ids),
+                    "mapped_profiles_total": mapped_profiles_total,
+                    **cohort_metrics,
                     "page_fingerprint": config.page_fingerprint(),
                     "code_version": identity["code_version"],
                     "created_at": datetime.now(timezone.utc).isoformat(),
+                    "content_freshness_audit": freshness,
                     **bundle_info,
                 },
             )
@@ -1139,8 +1367,11 @@ def run_inference_batch(
             "generation": generation,
             "files": snapshot["files"],
             "profiles": len(profile_ids),
+            "mapped_profiles_total": mapped_profiles_total,
+            **cohort_metrics,
             "shards_reused": sum(bool(shard.get("reused")) for shard in shards),
             "validation": validation,
+            "content_freshness_audit": freshness,
             "timings": timings,
             "sla_seconds": config.sla_seconds,
             "sla_met": timings["total_seconds"] <= config.sla_seconds,
@@ -1301,7 +1532,10 @@ def run_retrain_batch(
     from recsys_vnpt.rule_scorer import train_rule_scorer
     from recsys_vnpt.serving import _interactions_loader
 
-    data_end = normalize_data_end_at(data_end_at) if data_end_at is not None else None
+    effective_data_end_at = data_end_at if data_end_at is not None else config.data_end_at
+    data_end = normalize_data_end_at(effective_data_end_at) if effective_data_end_at is not None else None
+    if effective_data_end_at != config.data_end_at:
+        config = replace(config, data_end_at=effective_data_end_at)
 
     def body(work: Path, status: BatchStatus) -> dict[str, Any]:
         started = time.perf_counter()

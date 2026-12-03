@@ -135,6 +135,17 @@ class BatchConfig:
     device: str | None = None
     inference_history_days: int | None = None
     prepare_workers: int = 4
+    profile_selection: str = "active_mapped"
+    prepare_watch_mode: str = "full"
+    prepare_watch_lookback_days: int | None = None
+    prepare_feature_warmup_hours: int = 0
+    prepare_partition_late_days: int = 1
+    profile_registry_mode: str = "existing_or_bootstrap"
+    label_fit_policy: str = "legacy_20d"
+    consumed_policy: str = "legacy"
+    music_recommend_cooldown_hours: int = 24
+    content_freshness_audit: bool = True
+    data_end_at: str | None = None
 
     def __post_init__(self) -> None:
         problems = []
@@ -154,6 +165,44 @@ class BatchConfig:
             or self.inference_history_days <= 0
         ):
             problems.append("inference_history_days must be a positive integer or null")
+        if self.profile_selection not in {"active_mapped", "mapped_all"}:
+            problems.append("profile_selection must be active_mapped or mapped_all")
+        if self.prepare_watch_mode not in {"full", "recent", "reverse"}:
+            problems.append("prepare_watch_mode must be full, recent or reverse")
+        if self.prepare_watch_lookback_days is not None and (
+            isinstance(self.prepare_watch_lookback_days, bool)
+            or not isinstance(self.prepare_watch_lookback_days, int)
+            or self.prepare_watch_lookback_days < 1
+        ):
+            problems.append("prepare_watch_lookback_days must be a positive integer or null")
+        if (isinstance(self.prepare_feature_warmup_hours, bool)
+                or not isinstance(self.prepare_feature_warmup_hours, int)
+                or self.prepare_feature_warmup_hours < 0):
+            problems.append("prepare_feature_warmup_hours must be a nonnegative integer")
+        if self.prepare_watch_lookback_days is not None and self.prepare_feature_warmup_hours:
+            problems.append("set either prepare_watch_lookback_days or prepare_feature_warmup_hours, not both")
+        if (isinstance(self.prepare_partition_late_days, bool)
+                or not isinstance(self.prepare_partition_late_days, int)
+                or self.prepare_partition_late_days < 0):
+            problems.append("prepare_partition_late_days must be a nonnegative integer")
+        if self.profile_registry_mode not in {"existing_or_bootstrap"}:
+            problems.append("profile_registry_mode must be existing_or_bootstrap")
+        if self.label_fit_policy not in {"legacy_20d", "pre_test"}:
+            problems.append("label_fit_policy must be legacy_20d or pre_test")
+        if self.consumed_policy not in {"legacy", "by_family"}:
+            problems.append("consumed_policy must be legacy or by_family")
+        if (isinstance(self.music_recommend_cooldown_hours, bool)
+                or not isinstance(self.music_recommend_cooldown_hours, int)
+                or self.music_recommend_cooldown_hours < 1):
+            problems.append("music_recommend_cooldown_hours must be positive")
+        if not isinstance(self.content_freshness_audit, bool):
+            problems.append("content_freshness_audit must be a boolean")
+        if self.data_end_at is not None:
+            try:
+                from recsys_vnpt.canonical import normalize_data_end_at
+                normalize_data_end_at(self.data_end_at)
+            except (TypeError, ValueError) as error:
+                problems.append(f"data_end_at must be a valid ISO cutoff: {error}")
         for name in ("time_train", "time_valid", "time_test"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
@@ -243,7 +292,10 @@ class BatchConfig:
             "input_wait_seconds", "poll_seconds", "min_free_bytes", "workers", "prepare_workers", "shard_retries",
             "num_shards", "gate_max_regression", "gate_evaluation_profiles", "sla_seconds",
             "qualification_workloads", "qualification_repetitions", "verify_input_hashes",
-            "default_batch_id",
+            "default_batch_id", "prepare_watch_mode", "prepare_watch_lookback_days",
+            "prepare_feature_warmup_hours",
+            "prepare_partition_late_days", "profile_registry_mode", "label_fit_policy",
+            "data_end_at",
         }
         return stable_hash({k: v for k, v in asdict(self).items() if k not in operational})
 

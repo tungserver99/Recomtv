@@ -1,5 +1,6 @@
 
 import json
+import os
 import time
 from dataclasses import asdict
 from pathlib import Path
@@ -143,9 +144,16 @@ def build_temporal_project(
         max_event = pd.to_datetime(playback_events.get("event_end"), errors="coerce").max()
         if pd.isna(max_event):
             raise ValueError(f"no playback events exist at or before data_end_at={cutoff}")
-        fit_cutoff = (
-            max_event.normalize() - pd.Timedelta(days=20)
-            + pd.offsets.Day(1) - pd.Timedelta(1, unit="ns")
+        from recsys_vnpt.temporal import label_contract_fit_cutoff
+        fit_reference_event = max_event
+        if os.environ.get("RECSYS_VNPT_LABEL_FIT_POLICY", "legacy_20d") == "pre_test":
+            fit_reference_event = cutoff
+        fit_cutoff = label_contract_fit_cutoff(
+            fit_reference_event,
+            policy=os.environ.get("RECSYS_VNPT_LABEL_FIT_POLICY", "legacy_20d"),
+            time_train=int(os.environ.get("RECSYS_VNPT_TIME_TRAIN", str(time_train))),
+            time_valid=int(os.environ.get("RECSYS_VNPT_TIME_VALID", str(time_valid))),
+            time_test=int(os.environ.get("RECSYS_VNPT_TIME_TEST", str(time_test))),
         )
         label_contract = fit_label_contract(items, playback_events, domain, fit_cutoff)
         items = apply_atomic_duration(items, label_contract)

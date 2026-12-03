@@ -221,6 +221,7 @@ Mỗi job in ra một kết quả JSON trên stdout và thoát với mã 0, ho�
 | 12 | `SCHEMA_DRIFT` | chuẩn bị dữ liệu thô thất bại | so sánh schema của snapshot với batch trước |
 | 13 | `BATCH_LOCKED` | cùng job cho batch này đang chạy | nếu chủ sở hữu khóa (`locks/<name>/owner.json`) không còn, xóa thư mục khóa đó |
 | 14 | `CONFIG_INVALID` | file cấu hình hoặc batch id không hợp lệ | sửa cấu hình |
+| 15 | `PREPARED_DATA_UNAVAILABLE` | snapshot canonical/temporal chưa sẵn sàng hoặc không khớp input/config | chạy `prepare-data` bằng cùng config và batch id, rồi thử lại |
 | 20 | `MODEL_UNAVAILABLE` | không có bundle promote nào dùng được | chạy retrain, hoặc rollback con trỏ |
 | 21 | `RETRAIN_FAILED` | fit hoặc đánh giá scorer thất bại | xem `log.jsonl`; bundle đang promote vẫn tiếp tục phục vụ |
 | 22 | `QUALITY_GATE_FAILED` | bundle mới không qua gate | xem `gate.json`; bundle đang promote vẫn tiếp tục phục vụ |

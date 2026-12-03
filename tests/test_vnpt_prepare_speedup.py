@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import zlib
 import json
+import os
 from pathlib import Path
 import shutil
 
@@ -9,7 +10,23 @@ import pandas as pd
 import pytest
 
 import recsys_vnpt.prepare as prepare
-from recsys_vnpt.prepare import _iter_duration_chunks, _prepare_watch_file_cache, _stream_duration_dataset
+from recsys_vnpt.prepare import (
+    _iter_duration_chunks,
+    _prepare_watch_file_cache,
+    _stream_duration_dataset,
+)
+
+
+def test_canonical_partition_cache_recognizes_writer_shard_names(tmp_path):
+    output = tmp_path / "canonical"
+    playback_part = output / "playback_events_by_date" / "event_date=2025-02-20" / "part-00000.parquet"
+    interaction_part = output / "interactions_by_date" / "event_date=2025-02-20" / "part-00000.parquet"
+    playback_part.parent.mkdir(parents=True)
+    interaction_part.parent.mkdir(parents=True)
+    playback_part.touch()
+    interaction_part.touch()
+
+    assert prepare._canonical_partition_cache_ready(output)
 from recsys_vnpt.vnpt_reader import PREPARE_WATCH_COLUMNS, read_watch_history
 
 
@@ -130,6 +147,13 @@ def test_streamed_prepare_writes_parquet_without_serializing_cache_metadata(tmp_
     request.addfinalizer(lambda: shutil.rmtree(cache_work, ignore_errors=True))
     monkeypatch.setenv("RECSYS_VNPT_WORK_ROOT", str(cache_work))
     monkeypatch.setenv("RECSYS_VNPT_PREPARE_WORKERS", "1")
+    for name in (
+        "RECSYS_VNPT_WATCH_MODE", "RECSYS_VNPT_DATA_END_AT",
+        "RECSYS_VNPT_PREPARE_HISTORY_HOURS", "RECSYS_VNPT_WATCH_LOOKBACK_DAYS",
+        "RECSYS_VNPT_TEMPORAL_HISTORY_HOURS", "RECSYS_VNPT_PREPARE_FEATURE_WARMUP_HOURS",
+        "RECSYS_VNPT_PREPARE_STATE_ROOT",
+    ):
+        monkeypatch.delenv(name, raising=False)
 
     output = tmp_path / "output"
     streamed = _stream_duration_dataset(tmp_path, output / "interactions.parquet", output / "interactions_by_date")
@@ -138,3 +162,46 @@ def test_streamed_prepare_writes_parquet_without_serializing_cache_metadata(tmp_
     assert streamed.interaction_rows == 1
     assert interactions.loc[0, "profile_id"] == "00007"
     assert streamed.username_counts.loc[0, "username"] == "user"
+
+
+def test_recent_prepare_reuses_file_cache_and_state_across_batch_artifact_roots(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    for table in (
+        "it_customer_info", "vmp_content_movie_info_updated",
+        "vmp_content_music_info_updated", "vmp_content_vod_info_updated",
+        "tag_definitions", "content_tags", "recommend_rule_full_info",
+    ):
+        (source / table).mkdir(parents=True, exist_ok=True)
+    _write_partition(
+        source, "data_date=20250221", "part.deflate",
+        [_row(create_date="2025-02-21 12:00:00")],
+    )
+    monkeypatch.setenv("RECSYS_VNPT_SOURCE_ROOT", str(source))
+    monkeypatch.setenv("RECSYS_VNPT_WORK_ROOT", str(tmp_path / "work"))
+    monkeypatch.setenv("RECSYS_VNPT_PREPARE_STATE_ROOT", str(tmp_path / "work" / "prepare_state" / "all"))
+    monkeypatch.setenv("RECSYS_VNPT_PREPARE_WORKERS", "1")
+    monkeypatch.setenv("RECSYS_VNPT_WATCH_MODE", "recent")
+    monkeypatch.setenv("RECSYS_VNPT_PREPARE_HISTORY_HOURS", "264")
+    monkeypatch.setenv("RECSYS_VNPT_TEMPORAL_HISTORY_HOURS", "264")
+    monkeypatch.setenv("RECSYS_VNPT_PREPARE_FEATURE_WARMUP_HOURS", "0")
+    monkeypatch.setenv("RECSYS_VNPT_PARTITION_LATE_DAYS", "0")
+    monkeypatch.setenv("RECSYS_VNPT_DATA_END_AT", "2025-02-21T23:59:10+07:00")
+    state_root = Path(os.environ["RECSYS_VNPT_PREPARE_STATE_ROOT"])
+    first_root = tmp_path / "batch_one"
+    first = _stream_duration_dataset(
+        tmp_path, first_root / "interactions.parquet", first_root / "interactions_by_date"
+    )
+    state_root.mkdir(parents=True, exist_ok=True)
+    (state_root / "incremental_prepare_state.json").write_text(
+        json.dumps({"files": first.watch_read_plan["source_files"]}), encoding="utf-8"
+    )
+
+    second_root = tmp_path / "batch_two"
+    second = _stream_duration_dataset(
+        tmp_path, second_root / "interactions.parquet", second_root / "interactions_by_date"
+    )
+
+    assert len(second.watch_read_plan["unchanged_files"]) == 1
+    assert second.watch_read_plan["normalized_cache_files_reused"] == 1
+    assert second.watch_read_plan["raw_files_parsed"] == 0
+    assert len(list((second_root / "interactions_by_date").glob("event_date=*/part-*.parquet"))) == 1

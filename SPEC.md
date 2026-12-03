@@ -291,6 +291,8 @@ Cột "Khi phục vụ" là cấu hình mà job batch và `live-test` dùng
 | `tag_candidates_per_rule` | 0 | 0 | 0 = tắt kênh tag |
 | `two_tower_candidates_per_rule` | 200 | 200 | độ sâu kênh `deep_rule_popularity` (tên trường giữ từ bản cũ) |
 | `exclude_consumed` | True | True | bỏ nội dung profile đã xem |
+| `consumed_policy` | legacy | legacy | `legacy` loại nội dung đã xem trong lịch sử được nạp; `by_family` giữ Movie/Clip loại đã xem, Music chỉ bị ẩn trong cooldown |
+| `music_recommend_cooldown_hours` | 24 | 24 | thời gian cooldown nội dung Music khi bật `by_family` |
 | `exact_cowatch_enabled` | False | False | co-watch sparse cosine chính xác, chỉ để chẩn đoán |
 | `exact_cowatch_candidates` | 1000 | 1000 | như trên |
 | `external_candidate_mode` | rerank | rerank | chỉ dùng khi có ranking từ retriever bên ngoài (nghiên cứu hybrid two-tower) |
@@ -378,6 +380,32 @@ Mỗi candidate có các cột `profile_id`, `content_id`, `retrieval_score`,
 công thức ở bước 1 (`affinity="count"`), rồi chia cho điểm cao nhất của profile.
 Đây là thứ tự hàng heuristic (`rule_ordering=count`) và là thành phần incumbent mà
 rule scorer kết hợp (§6.5).
+
+### 5.5 Flexible VNPT prepare và inference
+
+Hai config thử GxEp được tách riêng khỏi config đang dùng:
+`configs/batch.gxep.flex.full-test.json` tạo registry bằng full prepare;
+`configs/batch.gxep.flex.test.json` chỉ đọc watch partitions gần đây.
+`full`, `active_mapped` và `legacy_20d` là các mặc định tương thích ngược. Config
+flex bật `recent` và `mapped_all`; temporal split vẫn có ba Train windows,
+Validation và Test. Với `time_train=72`, `time_valid=24`, `time_test=24`, bốn
+cửa sổ trước Test tương ứng 10 ngày. Recent history được đặt tường minh là 30
+ngày để làm warm-up và tính feature. Không cần full
+prepare hoặc snapshot registry cũ trước lần chạy đầu. Late-partition padding
+được cấu hình tường minh trong test config.
+
+Recent prepare cần cutoff `--data-end-at`. Registry giữ mapping cũ nếu đã có;
+nếu chưa có thì bootstrap từ mapping có nguồn trong recent window và báo coverage
+như observed window, không khẳng định toàn bộ nguồn. Prepare lưu manifest lần
+thành công gần nhất và log raw files đã parse, normalized cache reuse, file mới,
+đổi, hết hạn, coverage và khoảng ngày thực tế. Dữ liệu luôn được lọc theo
+`create_date`, không chỉ theo partition name.
+
+`consumed_policy=legacy` giữ cách loại nội dung đã xem trong lịch sử được nạp.
+`by_family` loại Movie/Clip đã xem trong lịch sử đó và ẩn Music trong
+`music_recommend_cooldown_hours`; không bảo đảm lifetime nếu chưa có chỉ mục
+consumed bền vững. `content_freshness_audit` đo catalog và output, không thay đổi
+ranking.
 
 ## 6. Rule scorer
 

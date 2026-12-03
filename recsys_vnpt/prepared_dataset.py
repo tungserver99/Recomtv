@@ -44,6 +44,13 @@ def preparation_config(config: BatchConfig, batch_started_at: datetime) -> dict[
         "time_valid": config.time_valid,
         "time_test": config.time_test,
         "sequence_mode": "historical",
+        "prepare_watch_mode": config.prepare_watch_mode,
+        "prepare_watch_lookback_days": config.prepare_watch_lookback_days,
+        "prepare_feature_warmup_hours": config.prepare_feature_warmup_hours,
+        "prepare_partition_late_days": config.prepare_partition_late_days,
+        "profile_registry_mode": config.profile_registry_mode,
+        "label_fit_policy": config.label_fit_policy,
+        "data_end_at": config.data_end_at,
     }
 
 
@@ -164,6 +171,18 @@ def write_prepared_dataset_manifest(
         except (OSError, json.JSONDecodeError) as error:
             raise BatchError("PREPARED_DATA_UNAVAILABLE", f"cannot read temporal windows: {error}") from error
         payload["temporal_windows"] = windows_payload.get("windows", [])
+        metrics_path = paths.artifact_root / "canonical" / config.domain / "data_metrics.json"
+        if metrics_path.is_file():
+            metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
+            payload["preparation_report"] = {
+                "effective_data_end_at": config.data_end_at,
+                "watch_read_plan": metrics.get("watch_read_plan"),
+                "profile_registry_snapshot": metrics.get("profile_registry_snapshot"),
+                "interaction_rows": metrics.get("interaction_rows"),
+                "canonical_profiles": metrics.get("profiles"),
+                "label_contract_hash": metrics.get("label_contract_hash"),
+                "label_contract_fit_cutoff": metrics.get("label_contract_fit_cutoff"),
+            }
         payload["artifacts"] = _artifact_inventory(paths.artifact_root, config.domain)
         input_root = (config.root("incoming_root") / input_manifest.batch_id).resolve()
         input_files = []

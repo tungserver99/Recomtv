@@ -103,6 +103,28 @@ def derive_relative_temporal_windows(
     return tuple(windows)
 
 
+def label_contract_fit_cutoff(
+    max_event_at: str | pd.Timestamp,
+    *,
+    policy: str = "legacy_20d",
+    time_train: int = 24,
+    time_valid: int = 24,
+    time_test: int = 24,
+) -> pd.Timestamp:
+    """Fit label references either with the legacy cutoff or just before Test."""
+    event_at = pd.Timestamp(max_event_at)
+    if pd.isna(event_at):
+        raise ValueError("max_event_at must be a valid timestamp")
+    if policy == "legacy_20d":
+        return event_at.normalize() - pd.Timedelta(days=20) + pd.offsets.Day(1) - pd.Timedelta(1, unit="ns")
+    if policy != "pre_test":
+        raise ValueError("label_fit_policy must be legacy_20d or pre_test")
+    test_window = derive_relative_temporal_windows(
+        event_at, time_train=time_train, time_valid=time_valid, time_test=time_test
+    )[-1]
+    return test_window.label_start - pd.Timedelta(1, unit="ns")
+
+
 def write_temporal_windows(directory, windows: tuple[TemporalWindow, ...], time_config: dict | None = None) -> None:
     import json
     from pathlib import Path

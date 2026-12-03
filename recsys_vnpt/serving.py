@@ -133,6 +133,8 @@ def serving_retrieval_config(
     candidate_rules: int = 40,
     reserved_per_rule: int = 10,
     source_candidates_per_rule: int = 20,
+    consumed_policy: str = "legacy",
+    music_recommend_cooldown_hours: int = 24,
 ) -> RetrievalConfig:
     return RetrievalConfig(
         global_candidates=candidate_budget,
@@ -144,6 +146,8 @@ def serving_retrieval_config(
         candidate_rules=candidate_rules,
         reserved_per_rule=reserved_per_rule,
         source_candidates_per_rule=source_candidates_per_rule,
+        consumed_policy=consumed_policy,
+        music_recommend_cooldown_hours=music_recommend_cooldown_hours,
     )
 
 
@@ -192,6 +196,21 @@ def load_serving_context(
         raise FileNotFoundError("Canonical artifacts are missing. Run pipeline_cli prepare first.")
     canonical = data_artifact_path("canonical", domain, project_root=root)
     contents = pd.read_parquet(content_path)
+    if data_end_at is not None:
+        versions_path = canonical / "content_versions.parquet"
+        if versions_path.is_file():
+            from recsys_vnpt.canonical import select_content_metadata_as_of
+            current = contents
+            as_of = select_content_metadata_as_of(pd.read_parquet(versions_path), data_end_at)
+            stable_columns = [
+                column for column in (
+                    "tag_names", "content_family", "atomic_duration_seconds",
+                    "raw_atomic_duration_seconds", "atomic_duration_fallback", "watch_cap_seconds",
+                ) if column in current and column not in as_of
+            ]
+            if stable_columns:
+                as_of = as_of.merge(current[["content_id", *stable_columns]], on="content_id", how="left")
+            contents = as_of
     membership = pd.read_parquet(membership_path)
     full_membership = membership.copy()
     profiles = pd.read_parquet(profile_path).drop_duplicates("profile_id")
@@ -206,9 +225,9 @@ def load_serving_context(
     if not users_path.exists():
         raise FileNotFoundError(f"Missing {users_path}. Run pipeline_cli prepare first.")
     users = pd.read_parquet(users_path)
-    cutoff = pd.to_datetime(interactions["create_date"], errors="coerce").max()
+    cutoff = pd.Timestamp(data_end_at) if data_end_at is not None else pd.to_datetime(interactions["create_date"], errors="coerce").max()
     if pd.isna(cutoff):
-        raise ValueError("Canonical interactions contain no valid create_date")
+        raise ValueError("Canonical interactions contain no valid create_date and no explicit serving cutoff was supplied")
     popularity = historical_content_popularity(interactions, cutoff=cutoff)
     contents, membership = balanced_catalog_cap(
         contents, membership, popularity, maximum_contents=num_contents
@@ -948,9 +967,13 @@ def popularity_live_test(
         test_candidates = test_candidates[
             test_candidates["profile_id"].astype(str).isin(set(profile_ids))
         ]
-        offline_cutoff = load_temporal_windows(
-            data_artifact_path("canonical", domain, "temporal", project_root=root)
-        )[4].history_end
+        offline_cutoff = next(
+            window.history_end
+            for window in load_temporal_windows(
+                data_artifact_path("canonical", domain, "temporal", project_root=root)
+            )
+            if window.name == "test"
+        )
         offline_popularity = historical_content_popularity(
             interactions, cutoff=offline_cutoff
         )

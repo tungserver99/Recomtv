@@ -40,7 +40,7 @@ def test_content_scope_accepts_vnpt_catalog_schema_without_total_episode(tmp_pat
 
     assert scope.contents.loc[0, "content_id"] == "movie-1"
     assert scope.contents.loc[0, "total_episode_log"] == 0
-    assert scope.contents.loc[0, "content_age_days"] == pytest.approx(365)
+    assert scope.contents.loc[0, "content_age_days"] == pytest.approx(366)
 
 
 def _scope(contents_by_rule: dict[str, list[str]]) -> content_scorer.ContentScope:

@@ -304,6 +304,7 @@ def _iter_duration_chunks(
     max_rows: int | None = None,
     require_precise_create_date: bool = False,
     progress_callback: Callable[..., None] | None = None,
+    selected_files: list[Path] | None = None,
 ):
     required = ["profile_id", "username", "content_id", "duration"]
     optional = [
@@ -322,7 +323,7 @@ def _iter_duration_chunks(
         from recsys_vnpt.vnpt_reader import PREPARE_WATCH_COLUMNS, _data_files
 
         found = False
-        source_files = _data_files(source_base, "watch_history_v2")
+        source_files = selected_files if selected_files is not None else _data_files(source_base, "watch_history_v2")
         workers = min(
             max(1, int(os.environ.get("RECSYS_VNPT_PREPARE_WORKERS", "4"))),
             os.cpu_count() or 1,
@@ -382,7 +383,7 @@ def _iter_duration_chunks(
                         found = True
                         emitted += len(chunk)
                         source_partition = next((part for part in path.parts if part.startswith(("data_date=", "data_month="))), None)
-                        _notify_progress(progress_callback, "duration_chunk", file=path.name, source_partition=source_partition, rows=emitted, chunk_rows=len(chunk), format="vnpt")
+                        _notify_progress(progress_callback, "duration_chunk", file=path.name, source_file=path.resolve().as_posix(), source_partition=source_partition, rows=emitted, chunk_rows=len(chunk), format="vnpt")
                         yield _normalize_duration_chunk(chunk, require_precise_create_date=require_precise_create_date)
                         if remaining is not None and remaining <= 0:
                             break
@@ -401,7 +402,7 @@ def _iter_duration_chunks(
                         continue
                     found = True
                     source_name = str(chunk["source_file"].iloc[0]) if "source_file" in chunk else "watch_history_v2"
-                    _notify_progress(progress_callback, "duration_chunk", file=source_name, source_partition=chunk["source_partition"].iloc[0] if "source_partition" in chunk else None, rows=len(chunk), chunk_rows=len(chunk), format="vnpt")
+                    _notify_progress(progress_callback, "duration_chunk", file=source_name, source_file=source_name, source_partition=chunk["source_partition"].iloc[0] if "source_partition" in chunk else None, rows=len(chunk), chunk_rows=len(chunk), format="vnpt")
                     yield _normalize_duration_chunk(chunk.drop(columns=["source_file", "source_partition"], errors="ignore"), require_precise_create_date=require_precise_create_date)
         if not found:
             raise FileNotFoundError(f"No watch history rows under VNPT source: {source_base}")
@@ -508,6 +509,31 @@ def _read_duration(project_root: Path, max_rows: int | None = None) -> pd.DataFr
     if not frames:
         raise FileNotFoundError("No duration CSV or parquet sources")
     return pd.concat(frames, ignore_index=True)
+
+
+def compare_watch_file_state(
+    previous: list[dict[str, Any]] | None,
+    current: list[dict[str, Any]],
+) -> dict[str, list[str]]:
+    """Classify selected raw files against the last READY prepare manifest."""
+    old = {
+        str(row.get("relative")): (row.get("size"), row.get("mtime_ns"))
+        for row in (previous or [])
+    }
+    new = {
+        str(row.get("relative")): (row.get("size"), row.get("mtime_ns"))
+        for row in current
+    }
+    return {
+        "new_files": sorted(set(new) - set(old)),
+        "changed_files": sorted(
+            name for name in set(new) & set(old) if new[name] != old[name]
+        ),
+        "expired_files": sorted(set(old) - set(new)),
+        "unchanged_files": sorted(
+            name for name in set(new) & set(old) if new[name] == old[name]
+        ),
+    }
 
 
 def _prepare_watch_file_cache(source_root_text: str, source_path_text: str, cache_root_text: str, require_precise: bool) -> dict[str, Any]:
@@ -625,8 +651,9 @@ def _read_watch_cache(result: dict[str, Any], source_path: Path, max_rows: int |
             continue
         if index == 0 and mapping_counts is not None:
             frame.attrs["vnpt_mapping_counts"] = mapping_counts
+        frame.attrs["vnpt_source_file"] = source_path.resolve().as_posix()
         emitted += len(frame)
-        _notify_progress(progress_callback, "duration_chunk", file=source_path.name, source_partition=source_partition, rows=emitted, chunk_rows=len(frame), format="vnpt", cache="hit" if result["cache_hit"] else "miss")
+        _notify_progress(progress_callback, "duration_chunk", file=source_path.name, source_file=source_path.resolve().as_posix(), source_partition=source_partition, rows=emitted, chunk_rows=len(frame), format="vnpt", cache="hit" if result["cache_hit"] else "miss")
         yield frame
 
 
@@ -638,6 +665,7 @@ class StreamedDuration:
     raw_username_counts: pd.DataFrame
     username_counts: pd.DataFrame
     member_counts: pd.DataFrame
+    watch_read_plan: dict[str, Any] | None = None
 
 
 def _combine_pair_counts(
@@ -685,20 +713,172 @@ def _stream_duration_dataset(
     rows = 0
     columns: tuple[str, ...] = ()
     dates: set[str] = set()
+    source_base = source_root(project_root)
+    source_format = detect_data_format(source_base)
+    selected_files = None
+    recent_start = recent_end = None
+    read_plan_summary = None
+    coverage_start = coverage_end = None
+    file_cache_stats = {"raw_files_parsed": set(), "normalized_cache_files_reused": set()}
+    state_root_text = os.environ.get("RECSYS_VNPT_PREPARE_STATE_ROOT")
+    state_root = Path(state_root_text) if state_root_text else interactions_path.parent
+    previous_state_path = state_root / "incremental_prepare_state.json"
+    try:
+        previous_state = json.loads(previous_state_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        previous_state = None
+    source_file_records: list[dict[str, Any]] = []
+    source_rows_by_file: dict[str, int] = {}
+    prepared_rows_by_file: dict[str, int] = {}
+    file_changes: dict[str, list[str]] = {
+        "new_files": [], "changed_files": [], "expired_files": [], "unchanged_files": []
+    }
+    if source_format == "vnpt":
+        from recsys_vnpt.watch_partition_selector import select_watch_files
+        mode = os.environ.get("RECSYS_VNPT_WATCH_MODE", "full")
+        cutoff_text = os.environ.get("RECSYS_VNPT_DATA_END_AT")
+        if cutoff_text:
+            from recsys_vnpt.canonical import normalize_data_end_at
+            cutoff = normalize_data_end_at(cutoff_text).to_pydatetime()
+        else:
+            cutoff = None
+        history_hours_text = os.environ.get("RECSYS_VNPT_PREPARE_HISTORY_HOURS", "")
+        temporal_history_hours_text = os.environ.get("RECSYS_VNPT_TEMPORAL_HISTORY_HOURS", "")
+        feature_warmup_hours_text = os.environ.get("RECSYS_VNPT_PREPARE_FEATURE_WARMUP_HOURS", "0")
+        lookback_days_text = os.environ.get("RECSYS_VNPT_WATCH_LOOKBACK_DAYS", "")
+        history_hours = int(history_hours_text) if history_hours_text else None
+        temporal_history_hours = int(temporal_history_hours_text) if temporal_history_hours_text else None
+        feature_warmup_hours = int(feature_warmup_hours_text) if feature_warmup_hours_text else 0
+        lookback = int(lookback_days_text) if lookback_days_text else None
+        late_days = int(os.environ.get("RECSYS_VNPT_PARTITION_LATE_DAYS", "1"))
+        plan = select_watch_files(
+            source_base / "watch_history_v2", mode=mode, cutoff=cutoff,
+            lookback_days=lookback, lookback_hours=history_hours, late_days=late_days,
+            reject_unknown=history_hours is not None,
+        )
+        selected_files = list(plan.selected_files)
+        for path in selected_files:
+            stat = path.stat()
+            source_file_records.append({
+                "relative": path.relative_to(source_base).as_posix(),
+                "size": stat.st_size,
+                "mtime_ns": stat.st_mtime_ns,
+            })
+        file_changes = compare_watch_file_state(
+            (previous_state or {}).get("files"), source_file_records
+        )
+        new_files = file_changes["new_files"]
+        changed_files = file_changes["changed_files"]
+        expired_files = file_changes["expired_files"]
+        recent_end = pd.Timestamp(cutoff) if cutoff is not None else None
+        effective_history = (
+            pd.Timedelta(hours=history_hours)
+            if history_hours is not None
+            else pd.Timedelta(days=lookback)
+            if lookback is not None
+            else None
+        )
+        recent_start = recent_end - effective_history if mode in {"recent", "reverse"} and recent_end is not None and effective_history is not None else None
+        read_plan_summary = {
+            "mode": mode,
+            "discovered_files": len(plan.discovered_files),
+            "selected_files": len(plan.selected_files),
+            "skipped_files": len(plan.skipped_files),
+            "selected_partitions": list(plan.selected_partitions),
+            "unknown_partition_files": [str(path) for path in plan.unknown_partition_files],
+            "effective_data_end_at": cutoff.isoformat() if cutoff else None,
+            "event_time_start": recent_start.isoformat() if recent_start is not None else None,
+            "event_time_end": recent_end.isoformat() if recent_end is not None else None,
+            "partition_late_days": late_days,
+            "required_history_hours": history_hours,
+            "temporal_required_history_hours": temporal_history_hours,
+            "feature_warmup_hours": feature_warmup_hours,
+            "history_extension_reason": (
+                "configured_feature_warmup" if feature_warmup_hours > 0
+                else "explicit_recent_lookback" if lookback is not None
+                else "temporal_windows_only"
+            ),
+            "new_files": new_files,
+            "changed_files": changed_files,
+            "expired_files": expired_files,
+            "unchanged_files": file_changes["unchanged_files"],
+            "incremental_fallback_reason": (
+                "no_successful_prepare_state" if previous_state is None
+                else "full_mode_rebuild" if mode == "full"
+                else None
+            ),
+        }
+        _notify_progress(
+            progress_callback, "watch_read_plan", mode=mode,
+            discovered_files=len(plan.discovered_files), selected_files=len(plan.selected_files),
+            skipped_files=len(plan.skipped_files), selected_partitions=list(plan.selected_partitions),
+            unknown_partition_files=[str(path) for path in plan.unknown_partition_files],
+            effective_data_end_at=cutoff.isoformat() if cutoff else None,
+            event_time_start=recent_start.isoformat() if recent_start is not None else None,
+            event_time_end=recent_end.isoformat() if recent_end is not None else None,
+            partition_late_days=late_days,
+            required_history_hours=history_hours,
+            temporal_required_history_hours=temporal_history_hours,
+            feature_warmup_hours=feature_warmup_hours,
+            history_extension_reason=read_plan_summary["history_extension_reason"],
+            new_files=len(new_files), changed_files=len(changed_files),
+            expired_files=len(expired_files),
+            incremental_fallback_reason=read_plan_summary["incremental_fallback_reason"],
+        )
+    def track_reader_progress(event: str, **fields: Any) -> None:
+        if event == "duration_chunk":
+            file_name = str(fields.get("source_file", fields.get("file", "")))
+            target = "normalized_cache_files_reused" if fields.get("cache") == "hit" else "raw_files_parsed"
+            file_cache_stats[target].add(file_name)
+            if file_name:
+                try:
+                    relative = Path(file_name).resolve().relative_to(source_base.resolve()).as_posix()
+                except (OSError, ValueError):
+                    relative = file_name
+                source_rows_by_file[relative] = source_rows_by_file.get(relative, 0) + int(fields.get("chunk_rows", 0))
+        _notify_progress(progress_callback, event, **fields)
     try:
         for part_index, raw_chunk in enumerate(
             _iter_duration_chunks(
                 project_root,
                 max_rows=None,
                 require_precise_create_date=require_precise_create_date,
-                progress_callback=progress_callback,
+                progress_callback=track_reader_progress,
+                selected_files=selected_files,
             )
         ):
             cached_pairs = raw_chunk.attrs.pop("vnpt_mapping_counts", None)
+            source_file_text = raw_chunk.attrs.pop("vnpt_source_file", None)
             chunk = raw_chunk.copy()
             # attrs carried the per-file sidecar between reader and aggregator;
             # it is transient metadata and must not be embedded in canonical parquet.
             chunk.attrs.pop("vnpt_mapping_counts", None)
+            if recent_start is not None or recent_end is not None:
+                event_time = pd.to_datetime(chunk.get("create_date"), errors="coerce")
+                before_filter_rows = len(chunk)
+                valid = event_time.notna()
+                if recent_start is not None:
+                    valid &= event_time.ge(recent_start)
+                if recent_end is not None:
+                    valid &= event_time.le(recent_end)
+                chunk = chunk.loc[valid].copy()
+                cached_pairs = None
+                filtered_rows = before_filter_rows - len(chunk)
+                if filtered_rows:
+                    _notify_progress(progress_callback, "watch_event_time_filtered", rows=filtered_rows)
+            if source_file_text:
+                try:
+                    relative = Path(source_file_text).resolve().relative_to(source_base.resolve()).as_posix()
+                except (OSError, ValueError):
+                    relative = source_file_text
+                prepared_rows_by_file[relative] = prepared_rows_by_file.get(relative, 0) + len(chunk)
+                if chunk.empty:
+                    continue
+            event_times = pd.to_datetime(chunk.get("create_date"), errors="coerce").dropna()
+            if not event_times.empty:
+                chunk_start, chunk_end = event_times.min(), event_times.max()
+                coverage_start = chunk_start if coverage_start is None else min(coverage_start, chunk_start)
+                coverage_end = chunk_end if coverage_end is None else max(coverage_end, chunk_end)
             if cached_pairs is not None:
                 for kind, target, account_col in (("raw_username", raw_counts, "username"), ("username", username_counts, "username"), ("member", member_counts, "member_id")):
                     pairs = cached_pairs.loc[cached_pairs["kind"].eq(kind), ["profile_id", "account_id", "mapping_interactions"]].rename(columns={"account_id": account_col})
@@ -718,7 +898,7 @@ def _stream_duration_dataset(
             chunk["username"] = normalize_username(chunk["username"])
 
             chunk.to_parquet(
-                temp_interactions / f"part_{part_index:05d}.parquet",
+                temp_interactions / f"part-{part_index:05d}.parquet",
                 index=False,
             )
             partition_dates = pd.to_datetime(
@@ -734,7 +914,7 @@ def _stream_duration_dataset(
                 directory = temp_dates / f"event_date={date}"
                 directory.mkdir(parents=True, exist_ok=True)
                 date_rows.drop(columns="_partition_date").to_parquet(
-                    directory / f"part_{part_index:05d}.parquet",
+                    directory / f"part-{part_index:05d}.parquet",
                     index=False,
                 )
             rows += len(chunk)
@@ -749,20 +929,52 @@ def _stream_duration_dataset(
 
         if rows == 0:
             raise FileNotFoundError("No duration rows were read")
-        for target in (interactions_path, date_partition_path):
-            if target.exists():
+        replacements = ((temp_interactions, interactions_path), (temp_dates, date_partition_path))
+        backups: list[tuple[Path, Path]] = []
+        published: list[Path] = []
+        try:
+            for _, target in replacements:
+                if target.exists():
+                    backup = target.with_name(f".{target.name}.{staging_token}.previous")
+                    target.replace(backup)
+                    backups.append((backup, target))
+            for staged, target in replacements:
+                staged.replace(target)
+                published.append(target)
+        except Exception:
+            for target in published:
                 if target.is_dir():
-                    shutil.rmtree(target)
-                else:
+                    shutil.rmtree(target, ignore_errors=True)
+                elif target.exists():
                     target.unlink()
-        temp_interactions.replace(interactions_path)
-        temp_dates.replace(date_partition_path)
+            for backup, target in backups:
+                if backup.exists() and not target.exists():
+                    backup.replace(target)
+            raise
+        for backup, _ in backups:
+            if backup.is_dir():
+                shutil.rmtree(backup, ignore_errors=True)
+            elif backup.exists():
+                backup.unlink()
     except Exception:
         for path in (temp_interactions, temp_dates):
             if path.exists():
                 shutil.rmtree(path)
         raise
 
+    for record in source_file_records:
+        record["rows"] = int(prepared_rows_by_file.get(record["relative"], 0))
+        record["raw_rows"] = int(source_rows_by_file.get(record["relative"], 0))
+    previous_record_rows = {
+        str(record.get("relative")): int(record.get("rows", 0) or 0)
+        for record in (previous_state or {}).get("files", [])
+    }
+    current_record_rows = {record["relative"]: record["rows"] for record in source_file_records}
+    incremental_row_counts = {
+        "new_rows": sum(current_record_rows.get(name, 0) for name in file_changes.get("new_files", [])),
+        "changed_rows": sum(current_record_rows.get(name, 0) for name in file_changes.get("changed_files", [])),
+        "expired_rows": sum(previous_record_rows.get(name, 0) for name in file_changes.get("expired_files", [])),
+    }
     return StreamedDuration(
         interaction_rows=rows,
         interaction_columns=columns,
@@ -770,6 +982,23 @@ def _stream_duration_dataset(
         raw_username_counts=_combine_pair_counts(raw_counts, "username"),
         username_counts=_combine_pair_counts(username_counts, "username"),
         member_counts=_combine_pair_counts(member_counts, "member_id"),
+        watch_read_plan={
+            **(read_plan_summary or {}),
+            "actual_rows": rows,
+            "actual_event_time_start": coverage_start.isoformat() if coverage_start is not None else None,
+            "actual_event_time_end": coverage_end.isoformat() if coverage_end is not None else None,
+            "raw_files_parsed": len(file_cache_stats["raw_files_parsed"]),
+            "normalized_cache_files_reused": len(file_cache_stats["normalized_cache_files_reused"]),
+            "new_files": len((read_plan_summary or {}).get("new_files", [])),
+            "changed_files": len((read_plan_summary or {}).get("changed_files", [])),
+            "expired_files": len((read_plan_summary or {}).get("expired_files", [])),
+            "new_rows": incremental_row_counts["new_rows"],
+            "changed_rows": incremental_row_counts["changed_rows"],
+            "expired_rows": incremental_row_counts["expired_rows"],
+            "late_changed_files": len((read_plan_summary or {}).get("changed_files", [])),
+            "incremental_fallback_reason": (read_plan_summary or {}).get("incremental_fallback_reason"),
+            "source_files": source_file_records,
+        } if read_plan_summary is not None else None,
     )
 
 
@@ -879,6 +1108,17 @@ def _canonical_output_paths(output: Path) -> dict[str, Path]:
         "label_contract": output / "label_contract_v4.json",
         "label_metrics": output / "label_metrics.json",
     }
+
+
+def _canonical_partition_cache_ready(output: Path) -> bool:
+    """Check shard names written by canonical Prepare for both datasets."""
+    playback_ready = any(
+        (output / "playback_events_by_date").glob("event_date=*/part-*.parquet")
+    )
+    interaction_ready = any(
+        (output / "interactions_by_date").glob("event_date=*/part-*.parquet")
+    )
+    return playback_ready and interaction_ready
 
 
 def _read_canonical_interactions(
@@ -1195,19 +1435,13 @@ def prepare_canonical_project(
     behavior_cache_ready = (
         not include_behavior or any((output / "behavior").glob("part_*.parquet"))
     )
-    playback_partitions_ready = any(
-        (output / "playback_events_by_date").glob("event_date=*/part-*.parquet")
-    )
-    interaction_partitions_ready = any(
-        (output / "interactions_by_date").glob("event_date=*/part-*.parquet")
-    )
+    partition_cache_ready = output.exists() and _canonical_partition_cache_ready(output)
     if (
         not force
         and cache_is_current(cache_path, fingerprint)
         and all(path.exists() for path in paths.values())
         and behavior_cache_ready
-        and playback_partitions_ready
-        and interaction_partitions_ready
+        and partition_cache_ready
     ):
         _notify_progress(progress_callback, "canonical_cache", status="reused", fingerprint=fingerprint)
         data_metrics = json.loads((output / "data_metrics.json").read_text(encoding="utf-8"))
@@ -1225,6 +1459,7 @@ def prepare_canonical_project(
 
     interactions_path = paths["interactions"]
     date_partition_path = output / "interactions_by_date"
+    watch_read_plan = None
     _notify_progress(progress_callback, "canonical_stage", stage="duration_interactions", status="started")
     if max_interaction_rows is None:
         streamed = _stream_duration_dataset(
@@ -1238,6 +1473,7 @@ def prepare_canonical_project(
         interaction_rows = streamed.interaction_rows
         interaction_columns = streamed.interaction_columns
         interaction_part_count = streamed.interaction_parts
+        watch_read_plan = streamed.watch_read_plan
     else:
         interactions = pd.concat(
             list(_iter_duration_chunks(
@@ -1356,6 +1592,54 @@ def prepare_canonical_project(
             "accounts_with_multiple_profiles"
         ],
     }
+    registry_text = os.environ.get("RECSYS_VNPT_PROFILE_REGISTRY")
+    pending_registry_path: Path | None = None
+    registry_profiles_before = 0
+    mapping_profiles_observed = int(profile_mapping["profile_id"].nunique()) if "profile_id" in profile_mapping else 0
+    if registry_text:
+        registry_path = Path(registry_text)
+        registry_mode = os.environ.get("RECSYS_VNPT_WATCH_MODE", "full")
+        registry_path.parent.mkdir(parents=True, exist_ok=True)
+        if registry_path.is_file():
+            registry = pd.read_parquet(registry_path)
+            registry_profiles_before = int(registry["profile_id"].nunique()) if "profile_id" in registry else 0
+            for column in profile_mapping.columns:
+                if column not in registry:
+                    registry[column] = pd.NA
+            for column in registry.columns:
+                if column not in profile_mapping:
+                    profile_mapping[column] = pd.NA
+            registry = registry[profile_mapping.columns].copy()
+            observed = profile_mapping.copy()
+            prior = registry.set_index("profile_id", drop=False)
+            conflicts_count = 0
+            for row_index, row in observed.iterrows():
+                profile_id = str(row["profile_id"])
+                if profile_id in prior.index:
+                    old = prior.loc[profile_id]
+                    if isinstance(old, pd.DataFrame):
+                        old = old.iloc[0]
+                    for column in ("username", "member_id"):
+                        old_value, new_value = old.get(column), row.get(column)
+                        if pd.notna(old_value) and pd.notna(new_value) and str(old_value) != str(new_value):
+                            conflicts_count += 1
+                    observed.loc[row_index] = old[profile_mapping.columns].to_numpy()
+            profile_mapping = pd.concat([registry, observed], ignore_index=True)
+            profile_mapping = profile_mapping.drop_duplicates("profile_id", keep="first").reset_index(drop=True)
+            _notify_progress(
+                progress_callback, "profile_registry_merge", status="completed",
+                registry_profiles=len(registry), observed_profiles=len(observed),
+                merged_profiles=len(profile_mapping), mapping_conflict_fields=conflicts_count,
+                policy="retain_existing_mapping",
+            )
+        else:
+            _notify_progress(
+                progress_callback, "profile_registry_bootstrap", status="started",
+                profiles=len(profile_mapping), path=str(registry_path),
+            )
+        pending_registry_path = registry_path
+        if registry_mode not in {"recent", "reverse"}:
+            _notify_progress(progress_callback, "profile_registry_bootstrap", status="completed", profiles=len(profile_mapping))
     profile_mapping.to_parquet(output / "profile_mapping.parquet", index=False)
 
     _notify_progress(progress_callback, "canonical_stage", stage="content_snapshots", status="started")
@@ -1417,19 +1701,35 @@ def prepare_canonical_project(
         playback_source,
         session_gap_minutes=session_gap_minutes,
     )
-    # Fit the gain references on history ending 20 days before the data's last
-    # event, the end of the training period under the 5x10-day window scheme, so
-    # the references never see the validation or test labels on any data period.
+    # Keep legacy label fitting by default, with an opt-in cutoff just before Test.
     max_playback_event = pd.to_datetime(
         playback_events["event_end"], errors="coerce"
     ).max()
-    label_fit_cutoff = (
-        max_playback_event.normalize()
-        - pd.Timedelta(days=20)
-        + pd.offsets.Day(1)
-        - pd.Timedelta(1, unit="ns")
-        if pd.notna(max_playback_event)
-        else pd.Timestamp("2025-01-31 23:59:59.999999999")
+    if pd.isna(max_playback_event):
+        raise ValueError("cannot fit label contract because playback events have no valid event_end")
+    from recsys_vnpt.temporal import label_contract_fit_cutoff
+    fit_policy = os.environ.get("RECSYS_VNPT_LABEL_FIT_POLICY", "legacy_20d")
+    fit_reference_event = max_playback_event
+    if fit_policy == "pre_test":
+        configured_cutoff = os.environ.get("RECSYS_VNPT_DATA_END_AT")
+        if configured_cutoff:
+            fit_reference_event = normalize_data_end_at(configured_cutoff)
+            assert fit_reference_event is not None
+        elif "create_date" in playback_source:
+            fit_reference_event = pd.to_datetime(playback_source["create_date"], errors="coerce").max()
+            if pd.isna(fit_reference_event):
+                raise ValueError("pre_test label policy requires valid interaction create_date values")
+    label_fit_cutoff = label_contract_fit_cutoff(
+        fit_reference_event,
+        policy=fit_policy,
+        time_train=int(os.environ.get("RECSYS_VNPT_TIME_TRAIN", "72")),
+        time_valid=int(os.environ.get("RECSYS_VNPT_TIME_VALID", "24")),
+        time_test=int(os.environ.get("RECSYS_VNPT_TIME_TEST", "24")),
+    )
+    _notify_progress(
+        progress_callback, "label_contract_fit_window", policy=fit_policy,
+        fit_cutoff=label_fit_cutoff.isoformat(), max_playback_event=max_playback_event.isoformat(),
+        window_reference_event=fit_reference_event.isoformat(),
     )
     label_contract = fit_label_contract(
         contents,
@@ -1516,6 +1816,20 @@ def prepare_canonical_project(
         for artifact in artifacts
     ]
     source_fingerprint = manifest_fingerprint(artifacts)
+    registry_snapshot = None
+    registry_text = os.environ.get("RECSYS_VNPT_PROFILE_REGISTRY")
+    if registry_text and Path(registry_text).is_file():
+        registry_file = Path(registry_text)
+        registry_digest = hashlib.sha256()
+        with registry_file.open("rb") as handle:
+            for block in iter(lambda: handle.read(1024 * 1024), b""):
+                registry_digest.update(block)
+        registry_stat = registry_file.stat()
+        registry_snapshot = {
+            "sha256": registry_digest.hexdigest(),
+            "size_bytes": registry_stat.st_size,
+            "profiles": int(profile_mapping["profile_id"].nunique()),
+        }
     data_metrics = {
         **content_result.metrics,
         "source_format": source_format,
@@ -1523,6 +1837,15 @@ def prepare_canonical_project(
         **member_mapping_metrics,
         "profiles_with_username_case_variants": len(case_variant_profiles),
         "interaction_rows": interaction_rows,
+        "watch_read_plan": watch_read_plan,
+        "profile_registry_snapshot": registry_snapshot,
+        "profile_registry_coverage": {
+            "registered_profiles": int(profile_mapping["profile_id"].nunique()),
+            "profiles_observed_in_current_window": mapping_profiles_observed,
+            "profiles_from_prior_registry": registry_profiles_before,
+            "source_scope": "full_source" if os.environ.get("RECSYS_VNPT_WATCH_MODE", "full") == "full" else "prepared_watch_window",
+            "complete_for_all_source_profiles": False,
+        },
         "interaction_date_partitions": interaction_part_count,
         "content_version_rows": len(content_versions),
         "canonical_user_rows": len(users_result.frame),
@@ -1577,6 +1900,46 @@ def prepare_canonical_project(
     (output / "data_metrics.json").write_text(
         json.dumps(data_metrics, indent=2, sort_keys=True), encoding="utf-8"
     )
+    if pending_registry_path is not None:
+        pending_registry_path.parent.mkdir(parents=True, exist_ok=True)
+        temporary_registry = pending_registry_path.with_name(
+            f".{pending_registry_path.name}.{os.getpid()}.tmp"
+        )
+        profile_mapping.to_parquet(temporary_registry, index=False)
+        temporary_registry.replace(pending_registry_path)
+    if watch_read_plan is not None:
+        state_root_text = os.environ.get("RECSYS_VNPT_PREPARE_STATE_ROOT")
+        state_root = Path(state_root_text) if state_root_text else output
+        state_root.mkdir(parents=True, exist_ok=True)
+        state_path = state_root / "incremental_prepare_state.json"
+        state_tmp = state_path.with_name(f".{state_path.name}.{os.getpid()}.tmp")
+        state_tmp.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "last_successful_prepare_at": pd.Timestamp.now(tz="UTC").isoformat(),
+                    "mode": watch_read_plan.get("mode"),
+                    "required_history_hours": watch_read_plan.get("required_history_hours"),
+                    "effective_data_end_at": watch_read_plan.get("effective_data_end_at"),
+                    "event_time_start": watch_read_plan.get("event_time_start"),
+                    "event_time_end": watch_read_plan.get("event_time_end"),
+                    "files": watch_read_plan.get("source_files", []),
+                    "last_prepare_stats": {
+                        key: watch_read_plan.get(key)
+                        for key in (
+                            "raw_files_parsed", "normalized_cache_files_reused",
+                            "new_files", "changed_files", "expired_files",
+                            "actual_rows", "actual_event_time_start", "actual_event_time_end",
+                            "incremental_fallback_reason",
+                        )
+                    },
+                },
+                indent=2,
+                sort_keys=True,
+            ),
+            encoding="utf-8",
+        )
+        state_tmp.replace(state_path)
     cache_path.write_text(json.dumps({"fingerprint": fingerprint}, indent=2), encoding="utf-8")
     _notify_progress(progress_callback, "canonical_stage", stage="complete", status="completed", rows=interaction_rows, contents=len(contents))
     return paths, data_metrics

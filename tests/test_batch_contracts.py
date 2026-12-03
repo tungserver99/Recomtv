@@ -1,4 +1,5 @@
 import json
+import os
 import pickle
 import sys
 from datetime import datetime, timezone
@@ -41,8 +42,16 @@ def _rewrite_ready(batch, mutate):
 
 
 def test_ready_manifest_defaults_to_a_metadata_fingerprint(tmp_path):
-    first = load_and_validate_ready(_batch(tmp_path / "x", "b1"), "b1")
-    second = load_and_validate_ready(_batch(tmp_path / "y", "b2"), "b2")
+    first_batch = _batch(tmp_path / "x", "b1")
+    second_batch = _batch(tmp_path / "y", "b2")
+    fixed_ns = 1_740_000_000_000_000_000
+    for batch in (first_batch, second_batch):
+        for path in batch.rglob("*"):
+            if path.is_file() and path.name != "_READY.json":
+                os.utime(path, ns=(fixed_ns, fixed_ns))
+        write_ready_manifest(batch, batch_started_at=BATCH_STARTED, verify_input_hashes=False)
+    first = load_and_validate_ready(first_batch, "b1")
+    second = load_and_validate_ready(second_batch, "b2")
     assert first.batch_started_at == BATCH_STARTED
     assert len(first.files) == 5
     # Same files under another batch id produce the same metadata identity.
@@ -141,6 +150,17 @@ def test_batch_config_metadata_validation_is_the_default(tmp_path):
     assert load_config(config_path).verify_input_hashes is False
     config_path.write_text(json.dumps({**roots, "verify_input_hashes": False}))
     assert load_config(config_path).verify_input_hashes is False
+
+
+def test_batch_config_defaults_keep_legacy_training_windows(tmp_path):
+    roots = {name: str(tmp_path) for name in ("incoming_root", "work_root", "delivery_root", "model_registry")}
+    legacy = BatchConfig(**roots)
+    assert legacy.profile_selection == "active_mapped"
+    assert legacy.prepare_watch_mode == "full"
+    assert legacy.label_fit_policy == "legacy_20d"
+    recent = BatchConfig(**roots, time_train=240, time_valid=24, time_test=24,
+                         prepare_watch_mode="recent", prepare_watch_lookback_days=32)
+    assert recent.time_valid == 24
 
 
 def test_default_batch_id_does_not_change_model_or_prepared_cache_identity(tmp_path):

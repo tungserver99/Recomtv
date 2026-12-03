@@ -159,7 +159,9 @@ def content_scope_as_of(
     if scoped.empty:
         raise ValueError(f"no servable content remains at cutoff {cutoff}")
 
-    scoped_created = pd.to_datetime(scoped["createdate"], errors="coerce")
+    scoped_created = pd.to_datetime(scoped["createdate"], errors="coerce").fillna(
+        pd.to_datetime(scoped["publish_date"], errors="coerce")
+    )
     frame = pd.DataFrame({"content_id": scoped["content_id"]})
     frame["content_duration_log"] = np.log1p(
         _numeric(scoped["content_duration"]).clip(lower=0).fillna(0.0)

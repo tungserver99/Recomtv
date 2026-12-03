@@ -15,6 +15,7 @@ in ``batch_contracts.EXIT_CODES``; progress goes to stderr as JSON lines.
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import json
 import sys
 import uuid
@@ -51,11 +52,16 @@ def main(argv: list[str] | None = None) -> int:
         command = commands.add_parser(name)
         command.add_argument("--config", required=True)
         command.add_argument("--batch-id", required=True)
-        if name in {"run-inference", "run-retrain"}:
+        if name in {"prepare-data", "run-inference", "run-retrain"}:
             command.add_argument("--data-end-at", help="Optional ISO cutoff, e.g. 2025-02-15T23:59:59+07:00")
+        if name in {"run-inference", "run-retrain"}:
             command.add_argument("--run-id", help="Reuse an earlier run ID for an idempotent retry")
         if name == "run-inference":
             command.add_argument("--model-path", help="Use this verified model bundle directory instead of the promoted model")
+    bootstrap = commands.add_parser("bootstrap-profile-registry", help="copy a durable profile mapping from an existing prepared snapshot")
+    bootstrap.add_argument("--config", required=True, help="target flexible config")
+    bootstrap.add_argument("--source-config", required=True, help="config of the existing prepared snapshot")
+    bootstrap.add_argument("--batch-id", required=True)
     ready = commands.add_parser("make-ready", help="hash a finished input batch and write _READY.json")
     ready.add_argument("--batch-dir", required=True)
     args = parser.parse_args(argv)
@@ -81,25 +87,33 @@ def main(argv: list[str] | None = None) -> int:
             from recsys_vnpt import batch_runner
 
             config = load_config(args.config)
-            if args.command in {"run-inference", "run-retrain"}:
+            if args.command == "bootstrap-profile-registry":
+                source_config = load_config(args.source_config)
+                result = batch_runner.bootstrap_profile_registry(config, source_config, args.batch_id)
+                print(json.dumps(result, indent=2, sort_keys=True, default=str))
+                return 0
+            requested_end_at = getattr(args, "data_end_at", None)
+            if requested_end_at is not None:
                 from recsys_vnpt.canonical import normalize_data_end_at
-
-                if args.data_end_at is not None:
-                    normalize_data_end_at(args.data_end_at)
+                normalize_data_end_at(requested_end_at)
+            if args.command in {"run-inference", "run-retrain"}:
+                effective_end_at = requested_end_at or getattr(config, "data_end_at", None)
                 active_run_id = args.run_id or uuid.uuid4().hex
                 if args.command == "run-inference":
                     result = batch_runner.run_inference_batch(
                         config,
                         args.batch_id,
-                        args.data_end_at,
+                        effective_end_at,
                         run_id=active_run_id,
                         model_path=args.model_path,
                     )
                 else:
                     result = batch_runner.run_retrain_batch(
-                        config, args.batch_id, args.data_end_at, run_id=active_run_id
+                        config, args.batch_id, effective_end_at, run_id=active_run_id
                     )
             else:
+                if requested_end_at is not None:
+                    config = replace(config, data_end_at=requested_end_at)
                 result = {
                     "preflight": _preflight,
                     "prepare-data": batch_runner.run_prepare_data_batch,

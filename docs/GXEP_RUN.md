@@ -21,7 +21,7 @@ Each is an independent JSON config passed through `--config`. Optional settings 
 `inference_history_days`, `fcn_epochs`, and `workers` remain supported. GxEp is selected with
 `"combination": "GxEp"`.
 
-## Run the test batch
+## Run the legacy test batch
 
 ```bash
 python -m recsys_vnpt.batch_cli make-ready --batch-dir data/data_new_test
@@ -44,3 +44,44 @@ When a new batch is copied in, run Make Ready again after the copy is complete, 
 READY is refreshed from file path, size, and modification time metadata. An unchanged input and
 prepare config reuse the existing Prepared Dataset; changed input metadata selects a new cache key.
 No converter is run by Prepare Data.
+
+## Run the independent recent VNPT test
+
+Use `configs/batch.gxep.flex.test.json` for an isolated recent-history run. The legacy
+temporal layout has three Train windows, Validation, and Test. With
+`time_train=72`, `time_valid=24`, and `time_test=24`, the four pre-Test windows
+cover 10 days. Prepare reads a configured 30-day recent history for warm-up.
+Set the same explicit cutoff on each command.
+`run-retrain` performs the Quality Gate and promotion, and `run-inference` publishes
+the client files.
+
+```bash
+python -m recsys_vnpt.batch_cli make-ready --batch-dir data/data_new_test
+python -m recsys_vnpt.batch_cli prepare-data --config configs/batch.gxep.flex.test.json --batch-id data_new_test --data-end-at "2025-02-20T23:59:10+07:00"
+python -m recsys_vnpt.batch_cli run-retrain --config configs/batch.gxep.flex.test.json --batch-id data_new_test --data-end-at "2025-02-20T23:59:10+07:00"
+python -m recsys_vnpt.batch_cli run-inference --config configs/batch.gxep.flex.test.json --batch-id data_new_test --data-end-at "2025-02-20T23:59:10+07:00"
+```
+
+For a new source batch, replace the cutoff with the final event timestamp you want
+to evaluate. Keep it identical for Prepare, Retrain, and Inference.
+
+## Production demo with configurable five-window training
+
+`configs/batch.gxep.production.demo.json` is isolated under
+`data/gxep_production_demo/`. It uses `time_train=72`, `time_valid=72`, and
+`time_test=24`; the temporal windows span 312 hours and remain the usual
+`train_1`, `train_2`, `train_3`, `validation`, `test` sequence. The unchanged
+`pop_30d_log` feature needs up to 720 hours of prior warm-up before the earliest
+Train cutoff, so this demo explicitly requests 720 warm-up hours. Prepare thus
+selects 1032 event-time hours, plus the configured one-day partition safety pad;
+the exact event-time filter still enforces the requested interval.
+
+```bash
+python -m recsys_vnpt.batch_cli prepare-data --config configs/batch.gxep.production.demo.json --batch-id data_new_test --data-end-at "2025-02-20T23:59:10+07:00"
+python -m recsys_vnpt.batch_cli run-retrain --config configs/batch.gxep.production.demo.json --batch-id data_new_test --data-end-at "2025-02-20T23:59:10+07:00"
+python -m recsys_vnpt.batch_cli run-inference --config configs/batch.gxep.production.demo.json --batch-id data_new_test --data-end-at "2025-02-20T23:59:10+07:00"
+```
+
+`run-retrain` runs evaluation, Quality Gate, and promotion. Change the three
+window values in the demo config to resize the temporal span; the Prepare horizon
+is derived from those values and the explicit warm-up setting.

@@ -597,7 +597,13 @@ def apply_orderings(
             parts.content_model, parts.content_scope, pairs, scope
         )
         metrics.update(content_metrics)
-        pairs["retrieval_score"] = rrf_fuse(pairs, [gbdt_signal, fcn_signal], scope, weight)
+        ensemble_score = rrf_fuse(pairs, [gbdt_signal, fcn_signal], scope, weight)
+        fcn_profiles = parts.fcn[config.content_fcn_family].profiles
+        in_vocabulary = pairs["profile_id"].isin(fcn_profiles).to_numpy()
+        cold_score = rrf_fuse(pairs, [gbdt_signal], scope, weight)
+        pairs["retrieval_score"] = np.where(in_vocabulary, ensemble_score, cold_score)
+        cold_profiles = set(pairs.loc[~in_vocabulary, "profile_id"].astype(str))
+        metrics["fcn_oov_fallback_profiles"] = len(cold_profiles)
     elif ordering == "routed":
         in_vocabulary = pairs["profile_id"].isin(parts.fcn[config.content_fcn_family].profiles).to_numpy()
         if config.routed_fallback == "learned_rrf":

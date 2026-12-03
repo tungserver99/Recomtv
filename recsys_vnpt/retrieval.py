@@ -152,6 +152,8 @@ class RetrievalConfig:
     tag_candidates_per_rule: int = 0
     two_tower_candidates_per_rule: int = 200
     exclude_consumed: bool = True
+    consumed_policy: str = "legacy"
+    music_recommend_cooldown_hours: int = 24
     exact_cowatch_enabled: bool = False
     exact_cowatch_candidates: int = 1000
     external_candidate_mode: str = "rerank"
@@ -165,6 +167,10 @@ class RetrievalConfig:
     recency_max_age_days: int = 0
 
     def __post_init__(self) -> None:
+        if self.consumed_policy not in {"legacy", "by_family"}:
+            raise ValueError("consumed_policy must be legacy or by_family")
+        if self.music_recommend_cooldown_hours < 1:
+            raise ValueError("music_recommend_cooldown_hours must be positive")
         if min(
             self.global_candidates,
             self.safety_candidates_per_rule,
@@ -697,6 +703,47 @@ class RetrievalIndex:
     index_preparation_seconds: float
 
 
+def consumed_content_ids_by_policy(
+    history: pd.DataFrame,
+    contents: pd.DataFrame,
+    cutoff: str | pd.Timestamp | None,
+    *,
+    policy: str = "legacy",
+    music_cooldown_hours: int = 24,
+) -> dict[str, set[str]]:
+    """Build per-profile exclusion sets from the history available to serving."""
+    if policy not in {"legacy", "by_family"}:
+        raise ValueError("consumed policy must be legacy or by_family")
+    if policy == "legacy":
+        return {
+            str(profile): set(group["content_id"].astype(str))
+            for profile, group in history.groupby("profile_id")
+        }
+    if history.empty:
+        return {}
+    family_column = "content_family" if "content_family" in contents else None
+    families = (
+        contents.drop_duplicates("content_id").set_index("content_id")[family_column].astype(str).str.lower().to_dict()
+        if family_column else {}
+    )
+    work = history.copy()
+    work["_event_time"] = pd.to_datetime(work.get("create_date"), errors="coerce")
+    cutoff_time = pd.Timestamp(cutoff) if cutoff is not None else work["_event_time"].max()
+    cooldown_start = cutoff_time - pd.Timedelta(hours=music_cooldown_hours)
+    result: dict[str, set[str]] = {}
+    for profile, group in work.groupby("profile_id"):
+        blocked: set[str] = set()
+        for _, row in group.iterrows():
+            content_id = str(row["content_id"])
+            family = families.get(content_id, "unknown")
+            if family in {"movie", "clip"} or family != "music":
+                blocked.add(content_id)
+            elif pd.notna(row["_event_time"]) and row["_event_time"] >= cooldown_start:
+                blocked.add(content_id)
+        result[str(profile)] = blocked
+    return result
+
+
 def prepare_retrieval_index(
     contents: pd.DataFrame,
     membership: pd.DataFrame,
@@ -941,10 +988,11 @@ def build_personalized_candidate_pools(
         }
         for profile, group in history_rules.groupby("profile_id")
     }
-    consumed_map = {
-        str(profile): set(group["content_id"].astype(str))
-        for profile, group in requested_history.groupby("profile_id")
-    }
+    consumed_map = consumed_content_ids_by_policy(
+        requested_history, contents, cutoff,
+        policy=config.consumed_policy,
+        music_cooldown_hours=config.music_recommend_cooldown_hours,
+    )
     tag_preferences: dict[str, dict[str, int]] = {}
     for profile, content_ids in consumed_map.items():
         counts_by_tag: dict[str, int] = {}

@@ -30,7 +30,9 @@ def _models():
     content = ContentScorerModel(
         heads={"completion_gain": _head(2)},
         level_maps={"type_index": {"1": 0}},
-        metrics={"content_scorer_training_rows": 20},
+        metrics={
+            "content_scorer_training_rows": 20,
+        },
     )
     return rule, content
 
@@ -78,4 +80,4 @@ def test_promotion_keeps_the_previous_pointer_for_rollback(tmp_path):
 
     assert promoted_bundle(registry) == second.resolve()
     previous = json.loads((registry / "previous_model.json").read_text())
-    assert previous["bundle_path"] == str(first.resolve())
+    assert (registry.parent / previous["bundle_path"]).resolve() == first.resolve()

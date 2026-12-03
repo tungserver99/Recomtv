@@ -1,0 +1,44 @@
+from pathlib import Path
+
+from recsys_vnpt.batch_contracts import load_config
+from recsys_vnpt.batch_runner import required_prepare_history_hours
+from recsys_vnpt.temporal import derive_relative_temporal_windows
+
+
+def test_prepare_history_is_temporal_span_plus_explicit_feature_warmup(tmp_path):
+    roots = {name: str(tmp_path / name) for name in (
+        "incoming_root", "work_root", "delivery_root", "model_registry"
+    )}
+    from recsys_vnpt.batch_contracts import BatchConfig
+
+    config = BatchConfig(
+        **roots,
+        time_train=10,
+        time_valid=5,
+        time_test=2,
+        prepare_watch_mode="recent",
+        prepare_feature_warmup_hours=7,
+    )
+
+    assert required_prepare_history_hours(config) == 44
+
+
+def test_production_demo_config_uses_flexible_temporal_values_and_popularity_warmup():
+    config_path = Path("configs/batch.gxep.production.demo.json")
+    config = load_config(config_path)
+
+    assert (config.time_train, config.time_valid, config.time_test) == (72, 72, 24)
+    assert 3 * config.time_train + config.time_valid + config.time_test == 312
+    windows = derive_relative_temporal_windows(
+        "2025-02-20T23:59:10", config.time_train, config.time_valid, config.time_test
+    )
+    assert [window.name for window in windows] == [
+        "train_1", "train_2", "train_3", "validation", "test"
+    ]
+    actual_window_ns = sum(
+        (window.label_end - window.label_start).value
+        for window in windows
+    )
+    assert abs(actual_window_ns - 312 * 3600 * 1_000_000_000) <= 10
+    assert config.prepare_feature_warmup_hours == 720
+    assert required_prepare_history_hours(config) == 1032
