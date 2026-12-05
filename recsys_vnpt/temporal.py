@@ -10,7 +10,7 @@ from typing import Iterable
 import numpy as np
 import pandas as pd
 
-from recsys_vnpt.canonical import historical_behavior_features
+from recsys_vnpt.canonical import historical_behavior_features, normalize_data_end_at
 from recsys_vnpt.config import DOMAIN_CONFIGS, get_domain_config
 from recsys_vnpt.source_manifest import schema_hash
 
@@ -65,6 +65,22 @@ def _day_end(value: str) -> pd.Timestamp:
         + pd.offsets.Day(1)
         - pd.Timedelta(1, unit="ns")
     )
+
+
+def resolve_temporal_reference(
+    data_end_at: str | pd.Timestamp | None,
+    event_times: Iterable[object],
+) -> pd.Timestamp:
+    """Use the explicit cutoff, or the latest event when no cutoff is set."""
+    if data_end_at is not None:
+        reference = normalize_data_end_at(data_end_at)
+        assert reference is not None
+        return reference
+    parsed = pd.to_datetime(event_times, errors="coerce")
+    reference = pd.Series(parsed).max()
+    if pd.isna(reference):
+        raise ValueError("temporal reference requires a valid cutoff or event timestamp")
+    return pd.Timestamp(reference)
 
 
 def derive_relative_temporal_windows(

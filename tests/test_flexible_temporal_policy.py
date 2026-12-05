@@ -1,6 +1,35 @@
 import pandas as pd
 
-from recsys_vnpt.temporal import derive_relative_temporal_windows, label_contract_fit_cutoff
+from recsys_vnpt.temporal import (
+    derive_relative_temporal_windows,
+    label_contract_fit_cutoff,
+    resolve_temporal_reference,
+)
+
+
+def test_temporal_reference_prefers_explicit_cutoff_over_last_observed_event():
+    cutoff = "2025-02-20T23:59:10+07:00"
+    last_event = pd.Timestamp("2025-02-20 13:50:00")
+
+    reference = resolve_temporal_reference(cutoff, pd.Series([last_event]))
+
+    assert reference == pd.Timestamp("2025-02-20 23:59:10")
+    windows = derive_relative_temporal_windows(reference, 72, 24, 24)
+    fit_cutoff = label_contract_fit_cutoff(
+        reference, policy="pre_test", time_train=72, time_valid=24, time_test=24
+    )
+    assert windows[-1].label_end == reference
+    assert fit_cutoff == windows[-1].label_start - pd.Timedelta(1, unit="ns")
+
+
+def test_temporal_reference_falls_back_to_last_event_without_explicit_cutoff():
+    events = pd.Series(
+        [pd.Timestamp("2025-02-20 13:50:00"), pd.Timestamp("2025-02-20 14:10:00")]
+    )
+
+    assert resolve_temporal_reference(None, events) == pd.Timestamp(
+        "2025-02-20 14:10:00"
+    )
 
 
 def test_pre_test_label_fit_ends_immediately_before_test_start():

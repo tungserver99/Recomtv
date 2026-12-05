@@ -60,6 +60,7 @@ from recsys_vnpt.temporal import (
     load_temporal_windows,
     mixed_negative_samples,
     persist_temporal_artifact,
+    resolve_temporal_reference,
     select_smoke_profile_cohort,
     split_aware_catalog_cap,
     temporal_window_fingerprint,
@@ -147,7 +148,9 @@ def build_temporal_project(
         from recsys_vnpt.temporal import label_contract_fit_cutoff
         fit_reference_event = max_event
         if os.environ.get("RECSYS_VNPT_LABEL_FIT_POLICY", "legacy_20d") == "pre_test":
-            fit_reference_event = cutoff
+            fit_reference_event = resolve_temporal_reference(
+                cutoff, interactions["create_date"]
+            )
         fit_cutoff = label_contract_fit_cutoff(
             fit_reference_event,
             policy=os.environ.get("RECSYS_VNPT_LABEL_FIT_POLICY", "legacy_20d"),
@@ -182,13 +185,7 @@ def build_temporal_project(
         )
 
     if window_mode == "relative":
-        max_event = pd.to_datetime(
-            interactions["create_date"], errors="coerce"
-        ).max()
-        if pd.isna(max_event):
-            raise ValueError(
-                "relative temporal windows require interactions with create_date"
-            )
+        max_event = resolve_temporal_reference(cutoff, interactions["create_date"])
         temporal_windows = derive_relative_temporal_windows(
             max_event, time_train=time_train, time_valid=time_valid, time_test=time_test
         )

@@ -15,7 +15,7 @@
   "gate_evaluation_profiles": 500,
   "fcn_epochs": 2,
   "fcn_schedule_epochs": 30,
-  "inference_history_days": 30,
+  "inference_history_days": null,
   "time_train": 72,
   "time_valid": 72,
   "time_test": 24,

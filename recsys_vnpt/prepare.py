@@ -1707,18 +1707,18 @@ def prepare_canonical_project(
     ).max()
     if pd.isna(max_playback_event):
         raise ValueError("cannot fit label contract because playback events have no valid event_end")
-    from recsys_vnpt.temporal import label_contract_fit_cutoff
+    from recsys_vnpt.temporal import (
+        label_contract_fit_cutoff,
+        resolve_temporal_reference,
+    )
     fit_policy = os.environ.get("RECSYS_VNPT_LABEL_FIT_POLICY", "legacy_20d")
     fit_reference_event = max_playback_event
     if fit_policy == "pre_test":
         configured_cutoff = os.environ.get("RECSYS_VNPT_DATA_END_AT")
-        if configured_cutoff:
-            fit_reference_event = normalize_data_end_at(configured_cutoff)
-            assert fit_reference_event is not None
-        elif "create_date" in playback_source:
-            fit_reference_event = pd.to_datetime(playback_source["create_date"], errors="coerce").max()
-            if pd.isna(fit_reference_event):
-                raise ValueError("pre_test label policy requires valid interaction create_date values")
+        fit_reference_event = resolve_temporal_reference(
+            configured_cutoff,
+            playback_source["create_date"] if "create_date" in playback_source else (),
+        )
     label_fit_cutoff = label_contract_fit_cutoff(
         fit_reference_event,
         policy=fit_policy,

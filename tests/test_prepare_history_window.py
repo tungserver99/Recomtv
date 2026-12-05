@@ -66,6 +66,18 @@ def test_production_demo_config_uses_temporal_span_without_implicit_feature_warm
     assert config.label_fit_policy == "pre_test"
     assert config.feature_window_hours == (72, 312)
     assert required_prepare_history_hours(config) == 312
+    assert config.inference_history_days is None
+
+
+def test_recent_flexible_config_and_full_history_comparison():
+    recent = load_config(Path("configs/batch.gxep.flex.test.json"))
+    full = load_config(Path("configs/batch.gxep.flex.full-test.json"))
+
+    assert recent.prepare_watch_mode == "recent"
+    assert recent.prepare_watch_lookback_days is None
+    assert recent.inference_history_days is None
+    assert full.prepare_watch_mode == "full"
+    assert full.inference_history_days is None
 
 
 def test_production_demo_delivery_stage_fits_legacy_windows_path_limit():
