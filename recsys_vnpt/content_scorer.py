@@ -22,7 +22,7 @@ import numpy as np
 import pandas as pd
 from scipy import sparse
 
-from recsys_vnpt.gbdt import head_device, make_head
+from recsys_vnpt.gbdt import head_device, make_head, predict_heads
 from recsys_vnpt.retrieval import ProfileHistoryIndex
 from recsys_vnpt.feature_history import (
     LEGACY_RESEARCH_FEATURE_RECENT_HOURS,
@@ -1001,10 +1001,9 @@ def content_scorer_signal(
             ).to_numpy(dtype=np.float32)
             feature_seconds += time.perf_counter() - feature_started
             prediction_started = time.perf_counter()
-            for gain, head in model.heads.items():
-                predictions[gain][positions[start : start + len(chunk)]] = head.predict(
-                    features
-                )
+            chunk_predictions = predict_heads(model.heads, features)
+            for gain, prediction in chunk_predictions.items():
+                predictions[gain][positions[start : start + len(chunk)]] = prediction
             prediction_seconds += time.perf_counter() - prediction_started
 
     rrf_started = time.perf_counter()

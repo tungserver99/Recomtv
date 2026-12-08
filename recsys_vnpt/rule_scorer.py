@@ -22,7 +22,7 @@ from recsys_vnpt.feature_history import (
     LEGACY_RESEARCH_FEATURE_RECENT_HOURS,
     resolve_feature_window_hours,
 )
-from recsys_vnpt.gbdt import head_device, make_head
+from recsys_vnpt.gbdt import head_device, make_head, predict_heads
 from recsys_vnpt.retrieval import ProfileHistoryIndex
 from recsys_vnpt.temporal import load_temporal_windows, temporal_artifact_root
 
@@ -607,13 +607,21 @@ def apply_rule_scorer(
     if chunk_size < 1:
         raise ValueError("rule scorer chunk_size must be positive")
     prediction_started = time.perf_counter()
-    for gain, head in model.heads.items():
-        features[f"predicted_{gain}"] = np.concatenate(
-            [
-                head.predict(x_serving[start : start + chunk_size])
-                for start in range(0, len(x_serving), chunk_size)
-            ]
-        ) if len(x_serving) else np.empty(0)
+    chunk_predictions: dict[str, list[np.ndarray]] = {
+        gain: [] for gain in model.heads
+    }
+    for start in range(0, len(x_serving), chunk_size):
+        predictions = predict_heads(
+            model.heads, x_serving[start : start + chunk_size]
+        )
+        for gain, prediction in predictions.items():
+            chunk_predictions[gain].append(prediction)
+    for gain in model.heads:
+        features[f"predicted_{gain}"] = (
+            np.concatenate(chunk_predictions[gain])
+            if chunk_predictions[gain]
+            else np.empty(0)
+        )
     features["learned_rule_score"] = rank_score(
         features, "predicted_completion_gain"
     ) + rank_score(features, "predicted_watch_time_gain")

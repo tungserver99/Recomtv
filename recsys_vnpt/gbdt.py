@@ -13,7 +13,6 @@ prediction uses the GPU when there is one and the CPU otherwise.
 from __future__ import annotations
 
 import functools
-import warnings
 from typing import Any
 
 import numpy as np
@@ -92,6 +91,7 @@ class XGBoostHead:
         }
         self.model: Any = None
         self.trained_on: str | None = None
+        self._prediction_device: str | None = None
 
     def fit(self, x: np.ndarray, y: np.ndarray, sample_weight: np.ndarray | None = None) -> "XGBoostHead":
         import xgboost as xgb
@@ -111,6 +111,7 @@ class XGBoostHead:
             sample_weight_eval_set=[weights[held]],
             verbose=False,
         )
+        self._prediction_device = self.trained_on
         return self
 
     @property
@@ -118,18 +119,72 @@ class XGBoostHead:
         return int(self.model.get_booster().num_boosted_rounds())
 
     def predict(self, x: np.ndarray) -> np.ndarray:
-        # ``cuda`` is an explicit request and must not silently run on the CPU;
-        # ``auto`` remains the portable fallback for legacy configurations.
+        return predict_heads({"prediction": self}, x)["prediction"]
+
+    def _configure_prediction_device(self) -> str:
         device = resolve_device(self.device, strict=self.device == "cuda")
-        self.model.set_params(device=device)
-        with warnings.catch_warnings():
-            # Host arrays on a CUDA booster go through a DMatrix copy: correct,
-            # and XGBoost says so once per process.
-            warnings.filterwarnings("ignore", message=".*mismatched devices.*")
-            # Every round that was grown, as the sklearn head does: early
-            # stopping ends training but does not roll back to the best round.
-            # The scorers' hyperparameters were tuned under that convention.
-            return self.model.predict(x, iteration_range=(0, self.n_iter_))
+        if getattr(self, "_prediction_device", None) != device:
+            self.model.set_params(device=device)
+            self._prediction_device = device
+        return device
+
+
+def predict_heads(heads: dict[str, Any], x: np.ndarray) -> dict[str, np.ndarray]:
+    """Predict a scorer's heads, sharing one input transfer/matrix per chunk."""
+    import xgboost as xgb
+
+    results: dict[str, np.ndarray] = {}
+    xgb_heads = {
+        name: head for name, head in heads.items() if isinstance(head, XGBoostHead)
+    }
+    for name, head in heads.items():
+        if name not in xgb_heads:
+            results[name] = np.asarray(head.predict(x))
+    if not xgb_heads:
+        return results
+
+    devices = {
+        name: head._configure_prediction_device()
+        for name, head in xgb_heads.items()
+    }
+    if len(set(devices.values())) != 1:
+        raise ValueError("XGBoost prediction heads must use the same device")
+    device = next(iter(devices.values()))
+    feature_types = tuple(next(iter(xgb_heads.values())).params["feature_types"])
+    if any(tuple(head.params["feature_types"]) != feature_types for head in xgb_heads.values()):
+        raise ValueError("XGBoost prediction heads must share the same feature types")
+    cupy = None
+    if device == "cuda":
+        try:
+            import cupy as cupy_module
+
+            cupy = cupy_module
+        except ImportError:
+            # Keep GPU prediction available if the CuPy runtime is unavailable.
+            pass
+
+    if cupy is not None:
+        gpu_matrix = cupy.asarray(x, dtype=cupy.float32)
+        for name, head in xgb_heads.items():
+            prediction = head.model.get_booster().inplace_predict(
+                gpu_matrix,
+                iteration_range=(0, head.n_iter_),
+                missing=np.nan,
+                validate_features=True,
+            )
+            results[name] = cupy.asnumpy(prediction)
+    else:
+        matrix = xgb.DMatrix(
+            x,
+            missing=np.nan,
+            feature_types=list(feature_types),
+            enable_categorical=True,
+        )
+        for name, head in xgb_heads.items():
+            results[name] = head.model.get_booster().predict(
+                matrix, iteration_range=(0, head.n_iter_)
+            )
+    return results
 
 
 def make_head(

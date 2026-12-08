@@ -32,6 +32,7 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextlib import contextmanager
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
+from io import StringIO
 from itertools import zip_longest
 from pathlib import Path
 from typing import Any, Iterator
@@ -584,8 +585,43 @@ def _content_freshness_audit(contents: pd.DataFrame, rule_content: str, cutoff) 
         "cutoff": end.isoformat(),
         "publish_date_missing_or_invalid": int((~published.notna()).sum()),
     }
-    emitted: list[tuple[str, str]] = []
-    for line in rule_content.splitlines():
+    windows: dict[int, dict[str, Any]] = {}
+    for days in (1, 7, 30):
+        eligible = valid & age_days.le(days)
+        eligible_ids = set(catalog_ids.loc[eligible])
+        result[f"eligible_{days}d_contents"] = int(catalog_ids.loc[eligible].nunique())
+        windows[days] = {
+            "eligible_ids": eligible_ids,
+            "content_ids": set(),
+            "slots": 0,
+            "profiles": set(),
+        }
+
+    family_output: dict[str, dict[str, Any]] = {}
+    family_col = "content_family" if "content_family" in contents else None
+    if family_col:
+        family_values = contents[family_col].astype(str).str.lower()
+        first_occurrence = ~catalog_ids.duplicated(keep="first")
+        family_by_content = dict(
+            zip(catalog_ids.loc[first_occurrence], family_values.loc[first_occurrence])
+        )
+        for family in ("movie", "clip", "music"):
+            family_ids = {
+                content_id for content_id, value in family_by_content.items()
+                if value == family
+            }
+            family_output[family] = {
+                "content_ids": set(), "slots": 0, "profiles": set()
+            }
+            for days in (1, 7, 30):
+                family_eligible = valid & age_days.le(days) & catalog_ids.isin(family_ids)
+                eligible_ids = set(catalog_ids.loc[family_eligible])
+                result[f"eligible_{family}_{days}d_contents"] = len(eligible_ids)
+
+    output_profiles: set[str] = set()
+    output_slots = 0
+    for line in StringIO(rule_content):
+        line = line.rstrip("\r\n")
         if "|" not in line:
             continue
         profile_id, payload = line.split("|", 1)
@@ -596,33 +632,32 @@ def _content_freshness_audit(contents: pd.DataFrame, rule_content: str, cutoff) 
             for item in items.split("$"):
                 _, marker, content_id = item.partition("#")
                 if marker and content_id:
-                    emitted.append((profile_id, content_id))
-    output = pd.DataFrame(emitted, columns=["profile_id", "content_id"])
-    for days in (1, 7, 30):
-        eligible = valid & age_days.le(days)
-        eligible_ids = set(catalog_ids.loc[eligible])
-        rows = output[output["content_id"].isin(eligible_ids)] if not output.empty else output
-        result[f"eligible_{days}d_contents"] = int(catalog_ids.loc[eligible].nunique())
-        result[f"output_{days}d_unique_contents"] = int(rows["content_id"].nunique())
-        result[f"output_{days}d_slots"] = int(len(rows))
-        result[f"output_{days}d_profiles"] = int(rows["profile_id"].nunique())
+                    output_profiles.add(profile_id)
+                    output_slots += 1
+                    for counts in windows.values():
+                        if content_id in counts["eligible_ids"]:
+                            counts["content_ids"].add(content_id)
+                            counts["slots"] += 1
+                            counts["profiles"].add(profile_id)
+                    for family, counts in family_output.items():
+                        if content_id in family_by_content and family_by_content[content_id] == family:
+                            counts["content_ids"].add(content_id)
+                            counts["slots"] += 1
+                            counts["profiles"].add(profile_id)
+
+    for days, counts in windows.items():
+        result[f"output_{days}d_unique_contents"] = len(counts["content_ids"])
+        result[f"output_{days}d_slots"] = counts["slots"]
+        result[f"output_{days}d_profiles"] = len(counts["profiles"])
         result[f"output_{days}d_profile_coverage"] = (
-            int(rows["profile_id"].nunique()) / max(int(output["profile_id"].nunique()), 1)
+            len(counts["profiles"]) / max(len(output_profiles), 1)
         )
-    family_col = "content_family" if "content_family" in contents else None
-    if family_col:
-        content_family = contents.assign(_content_id=catalog_ids).drop_duplicates("_content_id").set_index("_content_id")[family_col].astype(str).str.lower()
-        for family in ("movie", "clip", "music"):
-            family_ids = set(content_family.index[content_family.eq(family)])
-            for days in (1, 7, 30):
-                family_eligible = valid & age_days.le(days) & catalog_ids.isin(family_ids)
-                result[f"eligible_{family}_{days}d_contents"] = int(catalog_ids.loc[family_eligible].nunique())
-            family_output = output[output["content_id"].isin(family_ids)] if not output.empty else output
-            result[f"output_{family}_unique_contents"] = int(family_output["content_id"].nunique())
-            result[f"output_{family}_slots"] = int(len(family_output))
-            result[f"output_{family}_profiles"] = int(family_output["profile_id"].nunique())
-    result["output_profiles_total"] = int(output["profile_id"].nunique())
-    result["output_slots_total"] = int(len(output))
+    for family, counts in family_output.items():
+        result[f"output_{family}_unique_contents"] = len(counts["content_ids"])
+        result[f"output_{family}_slots"] = counts["slots"]
+        result[f"output_{family}_profiles"] = len(counts["profiles"])
+    result["output_profiles_total"] = len(output_profiles)
+    result["output_slots_total"] = output_slots
     return result
 
 

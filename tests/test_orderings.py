@@ -141,6 +141,103 @@ def test_ensemble_skips_fcn_for_oov_profiles_and_preserves_warm_scores(monkeypat
     assert metrics["fcn_candidates_skipped_fallback"] == 2
 
 
+def test_rule_and_content_scopes_keep_the_shared_interaction_window(monkeypatch):
+    from types import SimpleNamespace
+
+    from scipy import sparse
+
+    from recsys_vnpt import content_scorer, rule_scorer
+
+    cutoff = pd.Timestamp("2025-02-20T23:59:59")
+    interactions = pd.DataFrame(
+        {
+            "profile_id": ["p1", "p1", "p1"],
+            "content_id": ["c1", "c2", "c1"],
+            "create_date": pd.to_datetime(
+                ["2025-02-10", "2025-02-11", "2025-02-12"]
+            ),
+            "duration": [10.0, 20.0, 30.0],
+        }
+    )
+    membership = pd.DataFrame({"content_id": ["c1"], "rule_id": ["r1"]})
+    rules = pd.DataFrame({"rule_id": ["r1"], "rule_index": [0]})
+    scope = content_scorer.ContentScope(
+        contents=pd.DataFrame({"family_index": [0], "category_index": [0]}),
+        index={"c1": 0},
+        contents_by_rule={},
+        rules_by_content={},
+        tag_matrix=sparse.csr_matrix([[1.0]], dtype=np.float32),
+        tag_idf=np.array([], dtype=np.float32),
+        tag_norm=np.array([], dtype=np.float32),
+    )
+    monkeypatch.setattr(
+        rule_scorer,
+        "normal_rule_index",
+        lambda _canonical: (membership, rules),
+    )
+    monkeypatch.setattr(
+        rule_scorer,
+        "membership_and_rules_as_of",
+        lambda *_args: (membership, rules, {}, {"c1"}),
+    )
+    monkeypatch.setattr(
+        content_scorer,
+        "_normal_membership",
+        lambda _canonical: membership,
+    )
+    monkeypatch.setattr(
+        content_scorer,
+        "content_scope_as_of",
+        lambda *_args: (scope, None, {}),
+    )
+    monkeypatch.setattr(
+        content_scorer,
+        "popularity_at",
+        lambda *_args, **_kwargs: (np.zeros(1), np.zeros(1)),
+    )
+
+    def loader(content_ids, columns):
+        frame = interactions.loc[
+            interactions["content_id"].isin(content_ids), columns
+        ]
+        return frame.reset_index(drop=True)
+
+    rule_model = SimpleNamespace(
+        rule_index=rules[["rule_id", "rule_index"]],
+        feature_recent_hours=24,
+        feature_long_hours=48,
+    )
+    content_model = SimpleNamespace(level_maps={})
+    loaded_rule = rule_scorer.rule_serving_scope(
+        Path("canonical"), cutoff, rule_model, loader
+    )
+    reused_rule = rule_scorer.rule_serving_scope(
+        Path("canonical"), cutoff, rule_model, loader, interactions
+    )
+    loaded_content = content_scorer.content_serving_scope(
+        Path("canonical"), cutoff, content_model, loader
+    )
+    reused_content = content_scorer.content_serving_scope(
+        Path("canonical"), cutoff, content_model, loader, interactions
+    )
+
+    pd.testing.assert_frame_equal(
+        reused_rule.interactions.reset_index(drop=True),
+        loaded_rule.interactions.reset_index(drop=True),
+    )
+    pd.testing.assert_frame_equal(
+        reused_content.interactions.reset_index(drop=True),
+        loaded_content.interactions.reset_index(drop=True),
+    )
+    pd.testing.assert_frame_equal(
+        reused_rule.history[0].reset_index(drop=True),
+        loaded_rule.history[0].reset_index(drop=True),
+    )
+    np.testing.assert_array_equal(reused_content.popularity_all, loaded_content.popularity_all)
+    assert reused_rule.interactions["content_id"].unique().tolist() == ["c1"]
+    assert reused_content.interactions["content_id"].unique().tolist() == ["c1"]
+
+
 def test_segment_ordering_reorders_only_cold_profiles():
     pairs = _pairs()
     scope = orderings.SegmentScope(

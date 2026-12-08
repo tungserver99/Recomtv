@@ -5,6 +5,7 @@ pyarrow
 numpy
 scikit-learn==1.9.0
 xgboost==3.4.1
+cupy-cuda13x[ctk]==14.2.0
 tqdm
 polars
 joblib

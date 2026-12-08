@@ -1,6 +1,8 @@
 """Both gradient-boosting backends, and the GPU fallback the XGBoost one relies on."""
 
 import json
+import importlib.util
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -50,6 +52,145 @@ def test_xgboost_training_is_deterministic():
     first = gbdt.make_head("xgboost", "cpu", [True, False, False, False], **HEAD).fit(x, y, weights)
     second = gbdt.make_head("xgboost", "cpu", [True, False, False, False], **HEAD).fit(x, y, weights)
     assert np.array_equal(first.predict(x), second.predict(x))
+
+
+def test_xgboost_heads_share_one_prediction_matrix_and_match_individual_predictions(monkeypatch):
+    import xgboost as xgb
+
+    x, y, weights = _data(256)
+    heads = {
+        "completion_gain": gbdt.make_head(
+            "xgboost", "cpu", [True, False, False, False],
+            **{**HEAD, "max_iter": 8, "min_samples_leaf": 4},
+        ).fit(x, y, weights),
+        "watch_time_gain": gbdt.make_head(
+            "xgboost", "cpu", [True, False, False, False],
+            **{**HEAD, "max_iter": 8, "min_samples_leaf": 4},
+        ).fit(x, y * 2, weights),
+    }
+    expected = {
+        name: head.model.predict(x, iteration_range=(0, head.n_iter_))
+        for name, head in heads.items()
+    }
+    real_dmatrix = xgb.DMatrix
+    calls = []
+
+    def counting_dmatrix(data, **kwargs):
+        calls.append((data, kwargs))
+        return real_dmatrix(data, **kwargs)
+
+    monkeypatch.setattr(xgb, "DMatrix", counting_dmatrix)
+    actual = gbdt.predict_heads(heads, x)
+
+    assert len(calls) == 1
+    assert calls[0][1]["feature_types"] == ["c", "q", "q", "q"]
+    assert np.isnan(calls[0][0]).any()
+    for name in heads:
+        np.testing.assert_allclose(actual[name], expected[name], rtol=0, atol=1e-7)
+
+
+def test_cuda_heads_share_one_gpu_input_and_keep_iteration_ranges(monkeypatch):
+    conversions = []
+    predictions = []
+
+    class DeviceArray:
+        def __init__(self, values):
+            self.values = np.asarray(values)
+            self.__cuda_array_interface__ = {"version": 3}
+
+    class FakeCupy:
+        float32 = np.float32
+
+        @staticmethod
+        def asarray(values, dtype):
+            result = DeviceArray(np.asarray(values, dtype=dtype))
+            conversions.append(result)
+            return result
+
+        @staticmethod
+        def asnumpy(values):
+            return np.asarray(values)
+
+    class Booster:
+        def __init__(self, value):
+            self.value = value
+
+        def num_boosted_rounds(self):
+            return self.value
+
+        def inplace_predict(self, data, **kwargs):
+            predictions.append((self, data, kwargs))
+            return np.full(data.values.shape[0], self.value, dtype=np.float32)
+
+    class Model:
+        def __init__(self, value):
+            self.booster = Booster(value)
+            self.params = []
+
+        def set_params(self, **params):
+            self.params.append(params)
+
+        def get_booster(self):
+            return self.booster
+
+    monkeypatch.setattr(gbdt, "cuda_available", lambda: True)
+    monkeypatch.setitem(sys.modules, "cupy", FakeCupy)
+    heads = {
+        name: gbdt.XGBoostHead([True, False], "cuda", **HEAD)
+        for name in ("completion_gain", "watch_time_gain")
+    }
+    heads["completion_gain"].model = Model(4)
+    heads["watch_time_gain"].model = Model(7)
+
+    actual = gbdt.predict_heads(
+        heads, np.array([[1.0, 2.0], [np.nan, 3.0]], dtype=np.float32)
+    )
+
+    assert len(conversions) == 1
+    assert predictions[0][1] is predictions[1][1] is conversions[0]
+    assert [call[2]["iteration_range"] for call in predictions] == [(0, 4), (0, 7)]
+    assert all(call[2]["validate_features"] for call in predictions)
+    assert all(call[2]["missing"] is np.nan or np.isnan(call[2]["missing"]) for call in predictions)
+    np.testing.assert_array_equal(actual["completion_gain"], [4.0, 4.0])
+    np.testing.assert_array_equal(actual["watch_time_gain"], [7.0, 7.0])
+    gbdt.predict_heads(heads, np.ones((1, 2), dtype=np.float32))
+    assert len(conversions) == 2
+    assert all(len(head.model.params) == 1 for head in heads.values())
+
+
+@pytest.mark.skipif(not gbdt.cuda_available(), reason="XGBoost CUDA is unavailable")
+def test_cuda_xgboost_prediction_matches_cpu_on_synthetic_categorical_data():
+    x, y, weights = _data(256)
+    head = gbdt.make_head(
+        "xgboost", "cpu", [True, False, False, False],
+        **{**HEAD, "max_iter": 8, "min_samples_leaf": 4},
+    ).fit(x, y, weights)
+    expected = head.model.predict(x, iteration_range=(0, head.n_iter_))
+    head.device = "cuda"
+
+    actual = head.predict(x)
+    booster_config = json.loads(head.model.get_booster().save_config())
+
+    np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-6)
+    assert booster_config["learner"]["generic_param"]["device"].startswith("cuda")
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("cupy") is None or not gbdt.cuda_available(),
+    reason="CuPy or XGBoost CUDA is unavailable",
+)
+def test_cupy_inplace_prediction_matches_cpu_with_categorical_and_missing_values():
+    x, y, weights = _data(256)
+    head = gbdt.make_head(
+        "xgboost", "cpu", [True, False, False, False],
+        **{**HEAD, "max_iter": 8, "min_samples_leaf": 4},
+    ).fit(x, y, weights)
+    expected = head.model.predict(x, iteration_range=(0, head.n_iter_))
+    head.device = "cuda"
+
+    actual = head.predict(x)
+
+    np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-6)
 
 
 def test_a_gpu_request_without_a_gpu_fails_training_and_serving(monkeypatch):
