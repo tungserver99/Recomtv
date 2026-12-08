@@ -22,6 +22,7 @@ FROM python:3.13-slim AS runtime
 WORKDIR /app
 ENV PATH=/install/bin:$PATH \
     PYTHONPATH=/app:/install/lib/python3.13/site-packages \
+    CUDA_PATH=/install/lib/python3.13/site-packages/nvidia/cu13 \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 COPY --from=dependencies /install /install
