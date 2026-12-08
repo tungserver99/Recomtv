@@ -64,23 +64,34 @@ def main(argv: list[str] | None = None) -> int:
     bootstrap.add_argument("--batch-id", required=True)
     ready = commands.add_parser("make-ready", help="hash a finished input batch and write _READY.json")
     ready.add_argument("--batch-dir", required=True)
+    ready.add_argument("--report-batch-dir", help=argparse.SUPPRESS)
+    ready.add_argument("--data-end-at", help="Optional ISO cutoff to persist in _READY.json")
+    ready.add_argument("--data-end-at-source", help=argparse.SUPPRESS)
+    ready.add_argument("--allow-batch-id-update", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     active_run_id: str | None = None
 
     try:
         if args.command == "make-ready":
-            path = write_ready_manifest(args.batch_dir)
+            path = write_ready_manifest(
+                args.batch_dir,
+                data_end_at=args.data_end_at,
+                data_end_at_source=args.data_end_at_source,
+                allow_batch_id_update=args.allow_batch_id_update,
+            )
             # Validate the manifest and file metadata without rereading every
             # input's contents after it has just been written.
             manifest = load_and_validate_ready(
                 Path(args.batch_dir), Path(args.batch_dir).name, verify_checksums=False
             )
             result = {
-                "ready": str(path),
+                "ready": str(Path(args.report_batch_dir) / path.name) if args.report_batch_dir else str(path),
                 "batch_started_at": manifest.batch_started_at.isoformat(),
                 "input_fingerprint": manifest.fingerprint,
                 "fingerprint_mode": manifest.fingerprint_mode,
                 "source_format": manifest.source_format,
+                "data_end_at": manifest.data_end_at,
+                "data_end_at_source": manifest.data_end_at_source,
                 "files": len(manifest.files),
             }
         else:
@@ -97,26 +108,30 @@ def main(argv: list[str] | None = None) -> int:
                 from recsys_vnpt.canonical import normalize_data_end_at
                 normalize_data_end_at(requested_end_at)
             if args.command in {"run-inference", "run-retrain"}:
-                effective_end_at = requested_end_at or getattr(config, "data_end_at", None)
                 active_run_id = args.run_id or uuid.uuid4().hex
                 if args.command == "run-inference":
                     result = batch_runner.run_inference_batch(
                         config,
                         args.batch_id,
-                        effective_end_at,
+                        requested_end_at,
                         run_id=active_run_id,
                         model_path=args.model_path,
                     )
                 else:
                     result = batch_runner.run_retrain_batch(
-                        config, args.batch_id, effective_end_at, run_id=active_run_id
+                        config, args.batch_id, requested_end_at, run_id=active_run_id
                     )
             else:
                 if requested_end_at is not None:
                     config = replace(config, data_end_at=requested_end_at)
+                def _prepare_data(cfg, batch):
+                    if requested_end_at is None:
+                        return batch_runner.run_prepare_data_batch(cfg, batch)
+                    return batch_runner.run_prepare_data_batch(cfg, batch, requested_end_at)
+
                 result = {
                     "preflight": _preflight,
-                    "prepare-data": batch_runner.run_prepare_data_batch,
+                    "prepare-data": _prepare_data,
                     "qualify-hardware": batch_runner.qualify_hardware,
                 }[args.command](config, args.batch_id)
     except BatchError as error:

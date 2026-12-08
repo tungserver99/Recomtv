@@ -58,6 +58,34 @@ def test_ready_manifest_defaults_to_a_metadata_fingerprint(tmp_path):
     assert first.fingerprint == second.fingerprint
 
 
+def test_ready_manifest_persists_the_resolved_cutoff_and_source(tmp_path):
+    batch = _batch(tmp_path, "b1")
+    write_ready_manifest(
+        batch,
+        data_end_at="2025-02-20T23:59:59+07:00",
+        data_end_at_source="latest_watch_partition",
+    )
+
+    ready = load_and_validate_ready(batch, "b1")
+
+    assert ready.data_end_at == "2025-02-20T23:59:59+07:00"
+    assert ready.data_end_at_source == "latest_watch_partition"
+
+
+def test_ready_manifest_can_update_logical_batch_id_only_when_explicitly_allowed(tmp_path):
+    batch = _batch(tmp_path, "data")
+    raw = json.loads((batch / "_READY.json").read_text())
+    raw["batch_id"] = "data_new_test"
+    (batch / "_READY.json").write_text(json.dumps(raw), encoding="utf-8")
+
+    with pytest.raises(BatchError, match="batch id does not match"):
+        write_ready_manifest(batch, batch_id="data")
+
+    write_ready_manifest(batch, batch_id="data", allow_batch_id_update=True)
+
+    assert load_and_validate_ready(batch, "data").batch_id == "data"
+
+
 def test_ready_manifest_detects_vnpt_format_and_separates_its_fingerprint(tmp_path):
     legacy = load_and_validate_ready(_batch(tmp_path / "legacy", "legacy"), "legacy")
     batch = tmp_path / "vnpt" / "vnpt"

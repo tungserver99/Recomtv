@@ -366,7 +366,7 @@ def predict(
         if prepared is not None
         else prepare_inference_input(contract, frame, model_family)
     )
-    with torch.no_grad():
+    with torch.inference_mode():
         for start in range(0, len(frame), batch_size):
             with torch.autocast(
                 device_type=target.type,

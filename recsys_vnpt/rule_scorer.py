@@ -14,6 +14,7 @@ from typing import Any, Callable
 
 import numpy as np
 import pandas as pd
+import time
 
 from recsys_vnpt.canonical import select_content_metadata_as_of
 from recsys_vnpt.feature_history import (
@@ -22,6 +23,7 @@ from recsys_vnpt.feature_history import (
     resolve_feature_window_hours,
 )
 from recsys_vnpt.gbdt import head_device, make_head
+from recsys_vnpt.retrieval import ProfileHistoryIndex
 from recsys_vnpt.temporal import load_temporal_windows, temporal_artifact_root
 
 
@@ -222,6 +224,7 @@ def history_features(
     *,
     recent_hours: int = LEGACY_RESEARCH_FEATURE_RECENT_HOURS,
     long_hours: int = LEGACY_RESEARCH_FEATURE_LONG_HOURS,
+    profile_history_index: ProfileHistoryIndex | None = None,
 ) -> pd.DataFrame:
     """One row per (profile, eligible rule) with the scorer's input features.
 
@@ -237,7 +240,11 @@ def history_features(
         )
     )
 
-    requested = history[history["profile_id"].isin(profile_ids)].copy()
+    requested = (
+        profile_history_index.select(history, profiles)
+        if profile_history_index is not None
+        else history[history["profile_id"].isin(profile_ids)].copy()
+    )
     profile_totals = (
         requested.groupby("profile_id", as_index=False)
         .agg(
@@ -333,6 +340,7 @@ class RuleServingScope:
     metrics: dict[str, Any]
     interactions: pd.DataFrame
     history: tuple[pd.DataFrame, pd.DataFrame]
+    history_index: ProfileHistoryIndex
 
 
 def normal_rule_index(canonical: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -530,6 +538,7 @@ def rule_serving_scope(
     cutoff: pd.Timestamp,
     model: RuleScorerModel,
     interactions_loader: Callable[[set[str], list[str]], pd.DataFrame],
+    interactions_override: pd.DataFrame | None = None,
 ) -> RuleServingScope:
     """As-of rule scope and history at a serving cutoff.
 
@@ -544,18 +553,27 @@ def rule_serving_scope(
     membership, rules, metrics, content_ids = membership_and_rules_as_of(
         canonical, cutoff, normal_membership, rule_index
     )
-    interactions = interactions_loader(content_ids, INTERACTION_COLUMNS)
+    interactions = (
+        interactions_loader(content_ids, INTERACTION_COLUMNS)
+        if interactions_override is None
+        else interactions_override.loc[
+            interactions_override["content_id"].astype(str).isin(content_ids),
+            INTERACTION_COLUMNS,
+        ].copy()
+    )
+    prepared_history = rule_history(
+        interactions, cutoff, membership,
+        recent_hours=(getattr(model, "feature_recent_hours", None) or LEGACY_RESEARCH_FEATURE_RECENT_HOURS),
+        long_hours=(getattr(model, "feature_long_hours", None) or LEGACY_RESEARCH_FEATURE_LONG_HOURS),
+    )
     return RuleServingScope(
         cutoff=cutoff,
         membership=membership,
         rules=rules,
         metrics=metrics,
         interactions=interactions,
-        history=rule_history(
-            interactions, cutoff, membership,
-            recent_hours=(getattr(model, "feature_recent_hours", None) or LEGACY_RESEARCH_FEATURE_RECENT_HOURS),
-            long_hours=(getattr(model, "feature_long_hours", None) or LEGACY_RESEARCH_FEATURE_LONG_HOURS),
-        ),
+        history=prepared_history,
+        history_index=ProfileHistoryIndex.build(prepared_history[0]),
     )
 
 
@@ -565,10 +583,12 @@ def apply_rule_scorer(
     profiles: pd.Series,
     incumbent_scores: pd.DataFrame,
     fusion_weight: float = 1.25,
+    chunk_size: int = 200_000,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
     """Score every eligible rule for ``profiles`` and RRF-fuse with the incumbent."""
     if fusion_weight <= 0:
         raise ValueError("rule scorer fusion weight must be positive")
+    feature_started = time.perf_counter()
     features = history_features(
         scope.interactions,
         scope.cutoff,
@@ -578,16 +598,20 @@ def apply_rule_scorer(
         prepared=scope.history,
         recent_hours=(getattr(model, "feature_recent_hours", None) or LEGACY_RESEARCH_FEATURE_RECENT_HOURS),
         long_hours=(getattr(model, "feature_long_hours", None) or LEGACY_RESEARCH_FEATURE_LONG_HOURS),
+        profile_history_index=scope.history_index,
     )
     x_serving = features[list(FEATURE_COLUMNS)].to_numpy(dtype=np.float32)
+    feature_seconds = time.perf_counter() - feature_started
     # Chunked predict caps sklearn's float64 conversion buffer; full-frame
     # predict OOMs on memory-pressured hosts at ~1M rows.
-    chunk = 200_000
+    if chunk_size < 1:
+        raise ValueError("rule scorer chunk_size must be positive")
+    prediction_started = time.perf_counter()
     for gain, head in model.heads.items():
         features[f"predicted_{gain}"] = np.concatenate(
             [
-                head.predict(x_serving[start : start + chunk])
-                for start in range(0, len(x_serving), chunk)
+                head.predict(x_serving[start : start + chunk_size])
+                for start in range(0, len(x_serving), chunk_size)
             ]
         ) if len(x_serving) else np.empty(0)
     features["learned_rule_score"] = rank_score(
@@ -606,9 +630,12 @@ def apply_rule_scorer(
     ) + fusion_weight * rank_score(
         features, "learned_rule_score"
     ).to_numpy()
+    prediction_seconds = time.perf_counter() - prediction_started
     metrics = {
         "rule_ordering": "learned_rrf",
         "rule_scorer_fusion_weight": float(fusion_weight),
+        "rule_scorer_feature_seconds": feature_seconds,
+        "rule_scorer_prediction_and_fusion_seconds": prediction_seconds,
         **model.metrics,
         **{
             f"rule_scorer_evaluation_{key}": value

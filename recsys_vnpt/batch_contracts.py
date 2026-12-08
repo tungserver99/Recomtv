@@ -149,6 +149,10 @@ class BatchConfig:
     music_recommend_cooldown_hours: int = 24
     content_freshness_audit: bool = True
     data_end_at: str | None = None
+    inference_fcn_batch_size: int = 32768
+    inference_fcn_chunk_profiles: int = 1000
+    inference_content_gbdt_chunk_size: int = 500_000
+    inference_rule_gbdt_chunk_size: int = 500_000
 
     def __post_init__(self) -> None:
         problems = []
@@ -168,6 +172,15 @@ class BatchConfig:
             or self.inference_history_days <= 0
         ):
             problems.append("inference_history_days must be a positive integer or null")
+        for name in (
+            "inference_fcn_batch_size",
+            "inference_fcn_chunk_profiles",
+            "inference_content_gbdt_chunk_size",
+            "inference_rule_gbdt_chunk_size",
+        ):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                problems.append(f"{name} must be a positive integer")
         if self.profile_selection not in {"active_mapped", "mapped_all"}:
             problems.append("profile_selection must be active_mapped or mapped_all")
         if self.prepare_watch_mode not in {"full", "recent", "reverse"}:
@@ -280,6 +293,10 @@ class BatchConfig:
             routed_fallback=self.routed_fallback,
             rule_scorer_fusion_weight=self.rule_scorer_fusion_weight,
             content_scorer_fusion_weight=self.content_scorer_fusion_weight,
+            inference_fcn_batch_size=self.inference_fcn_batch_size,
+            inference_fcn_chunk_profiles=self.inference_fcn_chunk_profiles,
+            inference_content_gbdt_chunk_size=self.inference_content_gbdt_chunk_size,
+            inference_rule_gbdt_chunk_size=self.inference_rule_gbdt_chunk_size,
         )
 
     @property
@@ -379,6 +396,8 @@ class ReadyManifest:
     files: tuple[dict[str, Any], ...] = field(default_factory=tuple)
     fingerprint_mode: str = "metadata_path_size_mtime_v1"
     source_format: str = "legacy"
+    data_end_at: str | None = None
+    data_end_at_source: str | None = None
 
     @property
     def fingerprint(self) -> str:
@@ -522,6 +541,14 @@ def load_and_validate_ready(
             "INPUT_INTEGRITY",
             f"READY source_format={recorded_format!r} does not match detected format {source_format!r}",
         )
+    ready_cutoff = raw.get("data_end_at")
+    if ready_cutoff is not None:
+        from recsys_vnpt.canonical import normalize_data_end_at
+
+        try:
+            normalize_data_end_at(ready_cutoff)
+        except (TypeError, ValueError) as error:
+            raise BatchError("INPUT_INTEGRITY", f"invalid data_end_at in READY manifest: {error}") from error
     return ReadyManifest(
         batch_id=batch_id,
         batch_started_at=batch_started_at_from_metadata(raw),
@@ -529,6 +556,8 @@ def load_and_validate_ready(
         files=tuple(sorted(files, key=lambda row: row["path"])),
         fingerprint_mode=fingerprint_mode,
         source_format=source_format,
+        data_end_at=ready_cutoff,
+        data_end_at_source=raw.get("data_end_at_source"),
     )
 
 
@@ -562,6 +591,9 @@ def write_ready_manifest(
     batch_started_at: datetime | None = None,
     *,
     verify_input_hashes: bool = False,
+    data_end_at: str | None = None,
+    data_end_at_source: str | None = None,
+    allow_batch_id_update: bool = False,
 ) -> Path:
     """Commit a batch manifest using file metadata without reading raw contents.
 
@@ -570,6 +602,13 @@ def write_ready_manifest(
     batch_dir = Path(batch_dir)
     if not batch_dir.is_dir():
         raise BatchError("INPUT_INTEGRITY", f"batch directory does not exist: {batch_dir}")
+    if data_end_at is not None:
+        from recsys_vnpt.canonical import normalize_data_end_at
+
+        try:
+            normalize_data_end_at(data_end_at)
+        except ValueError as error:
+            raise BatchError("CONFIG_INVALID", str(error)) from error
     if batch_started_at is not None and (
         batch_started_at.tzinfo is None or batch_started_at.utcoffset() is None
     ):
@@ -579,6 +618,9 @@ def write_ready_manifest(
     previous_started = None
     previous_files: list[dict[str, Any]] | None = None
     previous_format = None
+    previous_batch_id = None
+    previous_data_end_at = None
+    previous_data_end_at_source = None
     if existing.is_file():
         # Preserve the original batch time while allowing changed metadata to
         # refresh the manifest. Old SHA-based manifests are upgraded in place.
@@ -586,11 +628,16 @@ def write_ready_manifest(
             old_payload = json.loads(existing.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as error:
             raise BatchError("INPUT_INTEGRITY", f"unreadable {existing}: {error}") from error
-        if old_payload.get("batch_id") != batch_id or batch_dir.name != batch_id:
+        previous_batch_id = old_payload.get("batch_id")
+        if batch_dir.name != batch_id or (
+            previous_batch_id != batch_id and not allow_batch_id_update
+        ):
             raise BatchError("INPUT_INTEGRITY", "batch id does not match existing READY manifest")
         previous_started = batch_started_at_from_metadata(old_payload)
         previous_files = old_payload.get("files") if isinstance(old_payload.get("files"), list) else None
         previous_format = old_payload.get("source_format")
+        previous_data_end_at = old_payload.get("data_end_at")
+        previous_data_end_at_source = old_payload.get("data_end_at_source")
         if batch_started_at is not None and previous_started != batch_started_at:
             raise BatchError("INPUT_INTEGRITY", "batch_started_at conflicts with the committed READY manifest")
     try:
@@ -611,7 +658,13 @@ def write_ready_manifest(
             if isinstance(row, dict)
         )
         new_files = sorted((row["path"], row["size_bytes"], row["modified_ns"]) for row in files)
-        if previous_format == source_format and old_files == new_files:
+        if (
+            previous_format == source_format
+            and previous_batch_id == batch_id
+            and old_files == new_files
+            and previous_data_end_at == data_end_at
+            and previous_data_end_at_source == data_end_at_source
+        ):
             return existing
     payload = {
         "schema_version": READY_SCHEMA_VERSION,
@@ -620,6 +673,8 @@ def write_ready_manifest(
         "created_at": datetime.now(timezone.utc).isoformat(),
         "fingerprint_mode": fingerprint_mode,
         "source_format": source_format,
+        "data_end_at": data_end_at,
+        "data_end_at_source": data_end_at_source,
         "files": files,
     }
     path = batch_dir / READY_FILE

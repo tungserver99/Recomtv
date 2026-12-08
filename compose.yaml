@@ -8,9 +8,8 @@ services:
     entrypoint: ["python", "-m", "recsys_vnpt.docker_cli"]
     environment:
       PYTHONUNBUFFERED: "1"
-      MYTV_BATCH_ID: ${BATCH_ID:-data}
-      MYTV_RUNTIME_DIR_HOST: ${MYTV_RUNTIME_DIR:?Set MYTV_RUNTIME_DIR}
-      MYTV_RUNTIME_DIR_CONTAINER: /app/data/gxep_docker_runtime
+      MYTV_HOST_DATA_ROOT: ${COMPOSE_PROJECT_DIR:-.}/data
+      MYTV_HOST_CONFIG_ROOT: ${COMPOSE_PROJECT_DIR:-.}/configs
     deploy:
       resources:
         reservations:
@@ -19,25 +18,5 @@ services:
               count: all
               capabilities: [gpu]
     volumes:
-      - type: bind
-        source: ${MYTV_RAW_DIR:?Set MYTV_RAW_DIR}
-        target: /app/data/${BATCH_ID:-data}
-        bind:
-          create_host_path: false
-      - type: bind
-        source: ${MYTV_RUNTIME_DIR:?Set MYTV_RUNTIME_DIR}
-        target: /app/data/gxep_docker_runtime
-        bind:
-          create_host_path: false
-      - type: bind
-        source: ${MYTV_CONFIG_FILE:?Set MYTV_CONFIG_FILE}
-        target: /app/config/batch.json
-        read_only: true
-        bind:
-          create_host_path: false
-      - type: bind
-        source: ./configs
-        target: /app/configs
-        read_only: true
-        bind:
-          create_host_path: false
+      - ./data:/app/data
+      - ./configs:/app/configs:ro

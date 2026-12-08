@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -142,6 +142,7 @@ def write_prepared_dataset_manifest(
         "input_fingerprint": input_manifest.fingerprint,
         "input_fingerprint_mode": input_manifest.fingerprint_mode,
         "preparation_config": preparation_config(config, input_manifest.batch_started_at),
+        "data_end_at": config.data_end_at,
         "preparation_config_hash": paths.config_hash,
         "artifact_key": paths.artifact_key,
         "artifact_root": paths.artifact_root.relative_to(config.root("work_root")).as_posix(),
@@ -215,6 +216,47 @@ def _unavailable(config: BatchConfig, batch_id: str, reason: str) -> BatchError:
 def load_prepared_dataset(config: BatchConfig, input_manifest: ReadyManifest) -> PreparedDataset:
     """Resolve only the prepared version pinned to this batch and config."""
     paths = prepared_dataset_paths(config, input_manifest)
+    if not paths.manifest_path.is_file():
+        # Retrain and inference without an explicit cutoff inherit the one
+        # pinned by Prepare. Find candidates matching every other setting.
+        batch_dir = paths.manifest_path.parent
+        candidates = []
+        if batch_dir.is_dir():
+            for candidate_path in batch_dir.glob("*.json"):
+                try:
+                    candidate = json.loads(candidate_path.read_text(encoding="utf-8"))
+                    recorded_config = candidate.get("preparation_config")
+                    recorded_cutoff = candidate.get("data_end_at", (recorded_config or {}).get("data_end_at"))
+                    if (
+                        candidate.get("status") == "READY"
+                        and candidate.get("batch_id") == input_manifest.batch_id
+                        and candidate.get("input_fingerprint") == input_manifest.fingerprint
+                        and recorded_config == preparation_config(
+                            replace(config, data_end_at=recorded_cutoff), input_manifest.batch_started_at
+                        )
+                    ):
+                        candidates.append((candidate_path, recorded_cutoff))
+                except (OSError, json.JSONDecodeError, TypeError, ValueError):
+                    continue
+        if config.data_end_at is not None:
+            matching = [row for row in candidates if row[1] == config.data_end_at]
+            if not matching and candidates:
+                raise _unavailable(
+                    config,
+                    input_manifest.batch_id,
+                    f"requested data_end_at {config.data_end_at!r} differs from the prepared dataset cutoff; "
+                    "run prepare-data again with the requested cutoff",
+                )
+            candidates = matching
+        if len(candidates) == 1:
+            _, recorded_cutoff = candidates[0]
+            return load_prepared_dataset(replace(config, data_end_at=recorded_cutoff), input_manifest)
+        if len(candidates) > 1:
+            raise _unavailable(
+                config,
+                input_manifest.batch_id,
+                "multiple prepared cutoffs match this input; specify --data-end-at to select one",
+            )
     try:
         payload = json.loads(paths.manifest_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as error:

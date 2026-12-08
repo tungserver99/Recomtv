@@ -13,6 +13,7 @@ ranks worse: the lever is distribution match, not negative hardness.
 from __future__ import annotations
 
 import hashlib
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -22,6 +23,7 @@ import pandas as pd
 from scipy import sparse
 
 from recsys_vnpt.gbdt import head_device, make_head
+from recsys_vnpt.retrieval import ProfileHistoryIndex
 from recsys_vnpt.feature_history import (
     LEGACY_RESEARCH_FEATURE_RECENT_HOURS,
     LEGACY_RESEARCH_FEATURE_LONG_HOURS,
@@ -504,6 +506,7 @@ def build_history_context(
     interactions: pd.DataFrame,
     cutoff: pd.Timestamp,
     scope: ContentScope,
+    profile_history_index: ProfileHistoryIndex | None = None,
 ) -> HistoryContext:
     """Reduce pre-cutoff history to the tables the pair features gather from."""
     profile_index = {
@@ -512,8 +515,13 @@ def build_history_context(
             sorted(profiles.astype(str).drop_duplicates())
         )
     }
-    history = interactions[
-        pd.to_datetime(interactions["create_date"], errors="coerce").le(cutoff)
+    history = (
+        profile_history_index.select(interactions, profile_index)
+        if profile_history_index is not None
+        else interactions
+    )
+    history = history[
+        pd.to_datetime(history["create_date"], errors="coerce").le(cutoff)
     ]
     rows = history["profile_id"].astype(str).map(profile_index)
     columns = history["content_id"].astype(str).map(scope.index)
@@ -666,6 +674,7 @@ class ContentServingScope:
     interactions: pd.DataFrame
     popularity_all: np.ndarray
     popularity_recent: np.ndarray
+    history_index: ProfileHistoryIndex
 
 
 def _normal_membership(canonical: Path) -> pd.DataFrame:
@@ -897,13 +906,21 @@ def content_serving_scope(
     cutoff: pd.Timestamp,
     model: ContentScorerModel,
     interactions_loader: Callable[[set[str], list[str]], pd.DataFrame],
+    interactions_override: pd.DataFrame | None = None,
 ) -> ContentServingScope:
     """Servable catalog, history and popularity at a serving cutoff, coded
     with the level maps the model was trained on."""
     scope, _, metrics = content_scope_as_of(
         canonical, cutoff, _normal_membership(canonical), model.level_maps
     )
-    interactions = interactions_loader(set(scope.index), INTERACTION_COLUMNS)
+    interactions = (
+        interactions_loader(set(scope.index), INTERACTION_COLUMNS)
+        if interactions_override is None
+        else interactions_override.loc[
+            interactions_override["content_id"].astype(str).isin(scope.index),
+            INTERACTION_COLUMNS,
+        ].copy()
+    )
     popularity_all, popularity_recent = popularity_at(
         interactions,
         cutoff,
@@ -917,6 +934,7 @@ def content_serving_scope(
         interactions=interactions,
         popularity_all=popularity_all,
         popularity_recent=popularity_recent,
+        history_index=ProfileHistoryIndex.build(interactions),
     )
 
 
@@ -957,13 +975,23 @@ def content_scorer_signal(
     )
     target_rows = scored[block_covered]
     predictions = {gain: np.full(len(scored), -np.inf) for gain in GAIN_COLUMNS}
+    history_context_seconds = 0.0
+    feature_seconds = 0.0
+    prediction_seconds = 0.0
     if len(target_rows):
+        context_started = time.perf_counter()
         context = build_history_context(
-            target_rows["profile_id"], serving.interactions, serving.cutoff, serving_scope
+            target_rows["profile_id"],
+            serving.interactions,
+            serving.cutoff,
+            serving_scope,
+            profile_history_index=serving.history_index,
         )
+        history_context_seconds = time.perf_counter() - context_started
         positions = np.flatnonzero(block_covered)
         for start in range(0, len(target_rows), chunk_size):
             chunk = target_rows.iloc[start : start + chunk_size]
+            feature_started = time.perf_counter()
             features = gather_pair_features(
                 chunk,
                 context,
@@ -971,16 +999,25 @@ def content_scorer_signal(
                 serving.popularity_all,
                 serving.popularity_recent,
             ).to_numpy(dtype=np.float32)
+            feature_seconds += time.perf_counter() - feature_started
+            prediction_started = time.perf_counter()
             for gain, head in model.heads.items():
                 predictions[gain][positions[start : start + len(chunk)]] = head.predict(
                     features
                 )
+            prediction_seconds += time.perf_counter() - prediction_started
 
+    rrf_started = time.perf_counter()
     learned = sum(
         reciprocal_rank(scored, predictions[gain], rank_scope) for gain in GAIN_COLUMNS
     )
+    rrf_seconds = time.perf_counter() - rrf_started
     metrics = {
         **model.metrics,
+        "content_scorer_history_context_seconds": history_context_seconds,
+        "content_scorer_feature_seconds": feature_seconds,
+        "content_scorer_prediction_seconds": prediction_seconds,
+        "content_scorer_rrf_seconds": rrf_seconds,
         "content_scorer_pairs_scored": int(block_covered.sum()),
         "content_scorer_pairs_out_of_scope_rate": float(1.0 - in_scope.mean())
         if len(scored)

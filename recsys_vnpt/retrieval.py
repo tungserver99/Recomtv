@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import time
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Iterable
 
 import numpy as np
 import pandas as pd
@@ -247,6 +247,7 @@ def profile_rule_affinity_scores(
     cutoff: str | pd.Timestamp | None = None,
     affinity: str = "count",
     half_life_days: float | None = None,
+    interactions_are_prefiltered: bool = False,
 ) -> pd.DataFrame:
     """Score every normal rule cheaply before content reranking.
 
@@ -276,37 +277,46 @@ def profile_rule_affinity_scores(
 
     history_events = pd.DataFrame(columns=["profile_id", "rule_id", "events"])
     if interactions is not None and not interactions.empty:
-        history = interactions.copy()
-        if cutoff is not None:
+        history = interactions if interactions_are_prefiltered else interactions.copy()
+        if cutoff is not None and not interactions_are_prefiltered:
             history = history[
                 pd.to_datetime(history["create_date"], errors="coerce")
                 <= pd.Timestamp(cutoff)
             ]
-        requested = set(profiles["profile_id"].astype(str))
-        history["profile_id"] = history["profile_id"].astype(str)
-        history["content_id"] = history["content_id"].astype(str)
-        history = history[history["profile_id"].isin(requested)]
+        if not interactions_are_prefiltered:
+            requested = set(profiles["profile_id"].astype(str))
+            history["profile_id"] = history["profile_id"].astype(str)
+            history["content_id"] = history["content_id"].astype(str)
+            history = history[history["profile_id"].isin(requested)]
+        event_columns = ["profile_id", "content_id"]
         if affinity == "gain":
             if "duration" not in history:
                 raise ValueError("gain rule affinity requires interaction duration")
-            history["_weight"] = (
+            event_columns.append("duration")
+        if half_life_days is not None:
+            if "create_date" not in history:
+                raise ValueError("rule affinity recency decay requires create_date")
+            event_columns.append("create_date")
+        events = history[event_columns].copy()
+        if affinity == "gain":
+            events["_weight"] = (
                 pd.to_numeric(history["duration"], errors="coerce")
                 .fillna(0.0)
                 .clip(lower=0.0)
             )
         else:
-            history["_weight"] = 1.0
+            events["_weight"] = 1.0
         if half_life_days is not None:
             age_days = (
                 pd.Timestamp(cutoff)
-                - pd.to_datetime(history["create_date"], errors="coerce")
+                - pd.to_datetime(events["create_date"], errors="coerce")
             ).dt.total_seconds() / 86400.0
-            history["_weight"] *= np.power(
+            events["_weight"] *= np.power(
                 0.5,
                 age_days.clip(lower=0.0).fillna(0.0) / float(half_life_days),
             )
         history_events = (
-            history[["profile_id", "content_id", "_weight"]]
+            events[["profile_id", "content_id", "_weight"]]
             .merge(rules[["content_id", "rule_id"]], on="content_id", how="inner")
             .groupby(["profile_id", "rule_id"])["_weight"]
             .sum()
@@ -676,6 +686,45 @@ def _exact_cosine_cowatch_rankings(
 
 
 @dataclass(frozen=True)
+class ProfileHistoryIndex:
+    """Stable row slices for selecting one shard's history without scanning all rows."""
+
+    row_positions: np.ndarray
+    profile_ranges: dict[str, tuple[int, int]]
+
+    @classmethod
+    def build(cls, history: pd.DataFrame) -> "ProfileHistoryIndex":
+        if "profile_id" not in history:
+            raise ValueError("profile history index requires profile_id")
+        profile_ids = history["profile_id"].astype(str).to_numpy()
+        if not len(profile_ids):
+            return cls(np.empty(0, dtype=np.int64), {})
+        codes, labels = pd.factorize(profile_ids, sort=False)
+        row_positions = np.argsort(codes, kind="stable").astype(np.int64, copy=False)
+        ordered_codes = codes[row_positions]
+        starts = np.r_[0, np.flatnonzero(ordered_codes[1:] != ordered_codes[:-1]) + 1]
+        stops = np.r_[starts[1:], len(row_positions)]
+        ranges = {
+            str(labels[int(ordered_codes[start])]): (int(start), int(stop))
+            for start, stop in zip(starts, stops)
+        }
+        return cls(row_positions, ranges)
+
+    def select(self, history: pd.DataFrame, profile_ids: Iterable[str]) -> pd.DataFrame:
+        spans = [
+            self.profile_ranges[str(profile_id)]
+            for profile_id in dict.fromkeys(map(str, profile_ids))
+            if str(profile_id) in self.profile_ranges
+        ]
+        if not spans:
+            return history.iloc[:0]
+        positions = np.concatenate(
+            [self.row_positions[start:stop] for start, stop in spans]
+        )
+        return history.iloc[positions]
+
+
+@dataclass(frozen=True)
 class RetrievalIndex:
     """Catalog rankings and the co-watch lookup, independent of who is served.
 
@@ -689,6 +738,7 @@ class RetrievalIndex:
     content_tags: dict[str, set[str]]
     base_rule_score: pd.Series
     history: pd.DataFrame
+    history_index: ProfileHistoryIndex
     history_sets: dict[str, list[str]]
     content_profiles: dict[str, list[str]]
     static_ranked: pd.DataFrame
@@ -800,6 +850,7 @@ def prepare_retrieval_index(
             ]
         history["profile_id"] = history["profile_id"].astype(str)
         history["content_id"] = history["content_id"].astype(str)
+    history_index = ProfileHistoryIndex.build(history)
 
     # Lightweight co-watch lookup, bounded per target profile below.
     history_ranked = history.copy()
@@ -909,6 +960,7 @@ def prepare_retrieval_index(
         content_tags=content_tags,
         base_rule_score=base_rule_score,
         history=history,
+        history_index=history_index,
         history_sets=history_sets,
         content_profiles=content_profiles,
         static_ranked=static_ranked,
@@ -966,8 +1018,8 @@ def build_personalized_candidate_pools(
     catalog_preparation_seconds = index.catalog_preparation_seconds
 
     history_started = time.perf_counter()
-    requested = set(profiles["profile_id"].astype(str))
-    requested_history = history[history["profile_id"].isin(requested)]
+    requested_profile_ids = list(profiles["profile_id"].astype(str).drop_duplicates())
+    requested_history = index.history_index.select(history, requested_profile_ids)
 
     history_rules = (
         requested_history[["profile_id", "content_id"]]
@@ -1007,9 +1059,6 @@ def build_personalized_candidate_pools(
 
     index_started = time.perf_counter()
     rows: list[dict[str, Any]] = []
-    requested_profile_ids = list(
-        profiles["profile_id"].astype(str).drop_duplicates()
-    )
     exact_cowatch_rankings = (
         _exact_cosine_cowatch_rankings(
             requested_profile_ids,

@@ -1,100 +1,54 @@
 # Docker Compose Batch CLI
 
-The Compose service uses the existing Batch CLI. Input files, prepared data,
-models, registries, and inference deliveries stay in host-mounted directories.
-The image contains first-party `.pyc` bytecode, not the `.py` source files.
+The image contains compiled `.pyc` application code. Configurations remain on
+the host under `./configs`, mounted read-only; raw input and configured runtime
+storage remain on the host under `./data`.
 
-## Host paths and configuration
-
-Edit `.env` (or export these values in Bash). Relative and absolute host paths
-are supported:
-
-```bash
-export BATCH_ID=data
-export MYTV_RAW_DIR=./data/data
-export MYTV_RUNTIME_DIR=./data/gxep_docker_runtime
-export MYTV_CONFIG_FILE=./configs/batch.docker.json
-mkdir -p "$MYTV_RUNTIME_DIR"
-```
-
-`MYTV_RAW_DIR` is the directory containing the batch files directly. Compose
-mounts it at `/app/data/$BATCH_ID`; the config's `incoming_root: "data"`
-therefore resolves the same batch ID. Runtime work, Prepared Dataset, model
-registry, and delivery outputs live under `MYTV_RUNTIME_DIR`. The config file
-is bind-mounted read-only and can be edited without rebuilding the image.
-
-For a different snapshot directory while keeping the same batch ID:
-
-```bash
-MYTV_RAW_DIR=./data/data_new docker compose run --rm cli make-ready \
-  --batch-id "$BATCH_ID"
-```
-
-Use the same `MYTV_RAW_DIR` and `BATCH_ID` for every job in that snapshot.
-Legacy input works with the existing legacy-compatible config; the flexible
-`prepare_watch_mode: "recent"` policy in this demo config is for VNPT input.
-Set it to `"full"` when preparing legacy input.
-
-## Build
-
-The default Compose service requests all NVIDIA GPUs. The host needs Docker
-Compose GPU support and the NVIDIA Container Toolkit.
+Build is independent of input and config paths:
 
 ```bash
 docker compose build
 ```
 
-## Run the batch
+Only `--config` and `--data-dir` are required for Docker Batch CLI commands.
+Paths may be relative to the project directory or absolute host paths inside
+the mounted `configs` and `data` directories. The wrapper uses a temporary
+config for CLI overrides and does not change the source config.
+
+- `--batch-id` defaults to the name of `--data-dir`.
+- `--runtime-dir` defaults to `work_root`, `delivery_root`, and `model_registry`
+  from the config. When supplied, those locations are grouped under that
+  runtime directory.
+- `--data-end-at` defaults to the latest valid
+  `watch_history_v2/data_date=YYYYMMDD` directory. Its cutoff is 23:59:59 at
+  UTC+07:00. Invalid partition names and dates are ignored.
+- `run-inference` uses the promoted model unless `--model-path` is supplied.
+
+The default cutoff is saved by Prepare. Retrain and inference reuse that cutoff
+from the matching Prepared Dataset and do not detect a newer raw-data cutoff
+or run Prepare implicitly. A different requested cutoff requires Prepare with
+that cutoff first.
 
 ```bash
 docker compose run --rm cli make-ready \
-  --batch-id "$BATCH_ID"
+  --config ./configs/batch.docker.json \
+  --data-dir ./data/data_new_test
 
 docker compose run --rm cli prepare-data \
-  --batch-id "$BATCH_ID" \
-  --data-end-at "$DATA_END_AT"
+  --config ./configs/batch.docker.json \
+  --data-dir ./data/data_new_test
 
 docker compose run --rm cli run-retrain \
-  --batch-id "$BATCH_ID" \
-  --data-end-at "$DATA_END_AT"
+  --config ./configs/batch.docker.json \
+  --data-dir ./data/data_new_test
 
 docker compose run --rm cli run-inference \
-  --batch-id "$BATCH_ID" \
-  --data-end-at "$DATA_END_AT"
+  --config ./configs/batch.docker.json \
+  --data-dir ./data/data_new_test
 ```
 
-`prepare-data` is explicit. Retrain and inference use the existing Prepared
-Dataset and do not invoke Prepare automatically. If `--data-end-at` is omitted,
-the Batch CLI uses its existing cutoff behavior. Inference uses the promoted
-model by default.
-
-Set a cutoff before running the commands when one is required:
-
-```bash
-export DATA_END_AT="2025-02-20T23:59:10+07:00"
-```
-
-## Optional model and profile registry
-
-Relative model paths resolve under `MYTV_RUNTIME_DIR`; absolute host paths under
-that directory are mapped into the container mount:
-
-```bash
-docker compose run --rm cli run-inference \
-  --batch-id "$BATCH_ID" \
-  --data-end-at "$DATA_END_AT" \
-  --model-path "work/models/<bundle-id>"
-```
-
-Bootstrap the profile registry from an existing prepared snapshot by passing a
-source config available in the mounted `configs` directory:
-
-```bash
-docker compose run --rm cli bootstrap-profile-registry \
-  --config /app/config/batch.json \
-  --source-config /app/configs/<source-config>.json \
-  --batch-id "$BATCH_ID"
-```
-
-`--run-id` is forwarded unchanged for idempotent retries of retrain or
-inference. The wrapper also forwards the current Batch CLI options.
+Explicit values remain available, for example `--batch-id snapshot`,
+`--runtime-dir ./data/custom_runtime`, `--data-end-at
+"2025-02-20T23:59:59+07:00"`, and `--model-path
+./data/custom_runtime/work/models/<bundle-id>`. Existing Batch CLI options such
+as `--run-id` are forwarded. Direct Python Batch CLI usage remains available.

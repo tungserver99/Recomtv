@@ -179,6 +179,7 @@ class ServingContext:
     ordering: OrderingConfig = field(default_factory=OrderingConfig)
     parts: OrderingParts = field(default_factory=OrderingParts)
     history_start: pd.Timestamp | None = None
+    context_timings: dict[str, float] = field(default_factory=dict)
 
 
 def load_serving_context(
@@ -303,6 +304,7 @@ def order_candidates(
     context: ServingContext, profiles: pd.DataFrame
 ) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, Any]]:
     """Retrieve candidates for ``profiles`` and order rules and contents."""
+    retrieval_started = time.perf_counter()
     candidate_pairs, metrics = build_personalized_candidate_pools(
         profiles,
         context.contents,
@@ -313,16 +315,23 @@ def order_candidates(
         config=context.retrieval_config,
         index=context.retrieval_index,
     )
+    metrics["inference_candidate_retrieval_seconds"] = time.perf_counter() - retrieval_started
     history = context.retrieval_index.history
+    profile_ids = profiles["profile_id"].astype(str)
+    shard_history = context.retrieval_index.history_index.select(
+        history, profile_ids.drop_duplicates()
+    )
+    affinity_started = time.perf_counter()
     rule_scores = profile_rule_affinity_scores(
         profiles,
         context.membership,
         context.popularity,
-        interactions=history[
-            history["profile_id"].isin(set(profiles["profile_id"].astype(str)))
-        ],
+        interactions=shard_history,
         cutoff=context.cutoff,
+        interactions_are_prefiltered=True,
     )
+    metrics["inference_rule_affinity_seconds"] = time.perf_counter() - affinity_started
+    ordering_started = time.perf_counter()
     candidate_pairs, rule_scores, ordering_metrics = apply_orderings(
         context.ordering,
         context.parts,
@@ -331,6 +340,7 @@ def order_candidates(
         rule_scores,
         context.membership,
     )
+    metrics["inference_model_ordering_seconds"] = time.perf_counter() - ordering_started
     metrics.update(ordering_metrics)
     return candidate_pairs, rule_scores, metrics
 
@@ -369,23 +379,75 @@ def recommend_profiles(
     missing = set(requested) - set(profiles["profile_id"].astype(str))
     if missing:
         raise ValueError(f"{len(missing)} requested profiles are not in the canonical mapping")
+    inference_started = time.perf_counter()
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.reset_peak_memory_stats()
+    except ImportError:
+        torch = None
+    retrieval_started = time.perf_counter()
     candidate_pairs, rule_scores, metrics = order_candidates(context, profiles)
+    retrieval_seconds = time.perf_counter() - retrieval_started
     pairs = candidate_pairs.merge(
         context.content_types, on="content_id", how="left", suffixes=("", "_item")
     )
     pairs["score"] = pairs["retrieval_score"].astype(float)
+    # Build positional lookups once. Re-stringifying and scanning every row for
+    # each page chunk multiplied assembly setup cost by the number of chunks.
+    pair_positions = {
+        str(profile_id): positions
+        for profile_id, positions in pairs.groupby(
+            pairs["profile_id"].astype(str), sort=False, observed=True
+        ).indices.items()
+    }
+    rule_positions = {
+        str(profile_id): positions
+        for profile_id, positions in rule_scores.groupby(
+            rule_scores["profile_id"].astype(str), sort=False, observed=True
+        ).indices.items()
+    }
     recommendations: dict[str, dict[str, Any]] = {}
+    assembly_started = time.perf_counter()
     for start in range(0, len(requested), chunk_size):
-        chunk = set(requested[start : start + chunk_size])
+        chunk = requested[start : start + chunk_size]
+        pair_rows = [pair_positions[profile] for profile in chunk if profile in pair_positions]
+        rule_rows = [rule_positions[profile] for profile in chunk if profile in rule_positions]
+        pair_chunk = pairs.iloc[np.sort(np.concatenate(pair_rows))] if pair_rows else pairs.iloc[:0]
+        rule_chunk = rule_scores.iloc[np.sort(np.concatenate(rule_rows))] if rule_rows else rule_scores.iloc[:0]
         recommendations.update(
             _assemble_chunk(
-                pairs[pairs["profile_id"].astype(str).isin(chunk)],
-                rule_scores[rule_scores["profile_id"].astype(str).isin(chunk)],
+                pair_chunk,
+                rule_chunk,
                 context.membership,
                 context.rule_popularity,
                 context.assembly_config,
             )
         )
+    assembly_seconds = time.perf_counter() - assembly_started
+    inference_seconds = time.perf_counter() - inference_started
+    metrics.update(
+        {
+            "inference_profiles": len(requested),
+            "inference_candidate_pairs": len(candidate_pairs),
+            "inference_retrieval_and_ordering_seconds": retrieval_seconds,
+            "inference_page_assembly_seconds": assembly_seconds,
+            "inference_seconds": inference_seconds,
+            "inference_profiles_per_second": len(requested) / max(inference_seconds, 1e-12),
+            "inference_candidates_per_second": len(candidate_pairs) / max(inference_seconds, 1e-12),
+            "inference_rss_bytes_after": _rss_bytes(),
+            "inference_peak_gpu_memory_bytes": (
+                int(torch.cuda.max_memory_allocated())
+                if torch is not None and torch.cuda.is_available()
+                else 0
+            ),
+            **{
+                f"inference_context_{key}": value
+                for key, value in context.context_timings.items()
+            },
+        }
+    )
     return recommendations, metrics
 
 

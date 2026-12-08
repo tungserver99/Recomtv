@@ -11,6 +11,7 @@ the same configuration. ``COMBINATIONS`` names every combination measured on
 from __future__ import annotations
 
 import argparse
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -83,6 +84,10 @@ class OrderingConfig:
     routed_fallback: str = "learned_rrf"
     rule_scorer_fusion_weight: float = 1.25
     content_scorer_fusion_weight: float = 5.0
+    inference_fcn_batch_size: int = 32768
+    inference_fcn_chunk_profiles: int = 1000
+    inference_content_gbdt_chunk_size: int = 500_000
+    inference_rule_gbdt_chunk_size: int = 500_000
 
     def __post_init__(self) -> None:
         for name, allowed in (
@@ -96,6 +101,13 @@ class OrderingConfig:
                 raise ValueError(f"{name} must be one of {allowed}, got {getattr(self, name)!r}")
         if self.rule_scorer_fusion_weight <= 0 or self.content_scorer_fusion_weight <= 0:
             raise ValueError("fusion weights must be positive")
+        if min(
+            self.inference_fcn_batch_size,
+            self.inference_fcn_chunk_profiles,
+            self.inference_content_gbdt_chunk_size,
+            self.inference_rule_gbdt_chunk_size,
+        ) < 1:
+            raise ValueError("inference chunk sizes must be positive")
 
     @property
     def rule_gbdt(self) -> bool:
@@ -329,6 +341,7 @@ def score_fcn(
     outputs: tuple[str, ...] = ("y_pred",),
     chunk_profiles: int = 1000,
     batch_size: int = 4096,
+    stage_timings: dict[str, float] | None = None,
 ) -> dict[str, np.ndarray]:
     """FCN outputs for every row of ``pairs``, built a chunk of profiles at a
     time so a shard never materialises its whole feature frame."""
@@ -346,6 +359,7 @@ def score_fcn(
         frame = pairs.iloc[positions].drop(columns=["username"], errors="ignore").copy()
         frame["profile_id"] = frame["profile_id"].astype(str)
         frame = frame.merge(scope.usernames, on="profile_id", how="left")
+        feature_started = time.perf_counter()
         features = build_pair_features(
             frame, None, scope.items, scope.users, scope.cutoff,
             profile_features=scope.profile_features,
@@ -356,12 +370,20 @@ def score_fcn(
                 features[column] = pd.to_numeric(features[column], errors="coerce").fillna(0.0)
         if len(features) != len(positions):
             raise ValueError("FCN feature joins changed the number of candidate rows")
+        if stage_timings is not None:
+            stage_timings["feature_seconds"] = stage_timings.get("feature_seconds", 0.0) + time.perf_counter() - feature_started
+        encoding_started = time.perf_counter()
         prepared = prepare_inference_input(fcn.contract, features, fcn.family)
+        if stage_timings is not None:
+            stage_timings["encoding_seconds"] = stage_timings.get("encoding_seconds", 0.0) + time.perf_counter() - encoding_started
+        forward_started = time.perf_counter()
         for output in outputs:
             scores[output][positions] = predict(
                 fcn.model, fcn.contract, features, fcn.family,
                 batch_size=batch_size, device=fcn.device, output_key=output, prepared=prepared,
             )
+        if stage_timings is not None:
+            stage_timings["forward_seconds"] = stage_timings.get("forward_seconds", 0.0) + time.perf_counter() - forward_started
     return scores
 
 
@@ -525,10 +547,19 @@ def ordering_parts(
     cutoff = pd.Timestamp(cutoff)
     return OrderingParts(
         rule_model=rule_model if config.rule_gbdt else None,
-        rule_scope=rule_serving_scope(canonical, cutoff, rule_model, interactions_loader) if config.rule_gbdt else None,
+        rule_scope=(
+            rule_serving_scope(
+                canonical, cutoff, rule_model, interactions_loader,
+                interactions_override=interactions,
+            )
+            if config.rule_gbdt else None
+        ),
         content_model=content_model if config.content_gbdt else None,
         content_scope=(
-            content_serving_scope(canonical, cutoff, content_model, interactions_loader)
+            content_serving_scope(
+                canonical, cutoff, content_model, interactions_loader,
+                interactions_override=interactions,
+            )
             if config.content_gbdt
             else None
         ),
@@ -553,15 +584,47 @@ def apply_orderings(
 
     metrics: dict[str, Any] = {}
     fcn_scores: dict[str, dict[str, np.ndarray]] = {}
+    fcn_scored_positions = 0
+    fcn_skipped_positions = 0
+    fcn_timings = {"feature_seconds": 0.0, "encoding_seconds": 0.0, "forward_seconds": 0.0}
     for family in config.fcn_families:
         outputs = ("y_pred",) if config.content_fcn and family == config.content_fcn_family else ()
         if config.rule_ordering == "fcn" and family == RULE_FCN_FAMILY:
             outputs += ("rule_score",)
-        fcn_scores[family] = score_fcn(parts.fcn[family], parts.fcn_scope, candidate_pairs, outputs)
+        scorer = parts.fcn[family]
+        score_positions = np.arange(len(candidate_pairs))
+        if (
+            outputs == ("y_pred",)
+            and config.content_ordering in {"ensemble", "routed"}
+            and family == config.content_fcn_family
+        ):
+            in_vocabulary = candidate_pairs["profile_id"].astype(str).isin(scorer.profiles).to_numpy()
+            score_positions = np.flatnonzero(in_vocabulary)
+        fcn_scored_positions += len(score_positions) if outputs else 0
+        fcn_skipped_positions += len(candidate_pairs) - len(score_positions) if outputs else 0
+        if outputs and len(score_positions):
+            scored = score_fcn(
+                scorer,
+                parts.fcn_scope,
+                candidate_pairs.iloc[score_positions],
+                outputs,
+                chunk_profiles=config.inference_fcn_chunk_profiles,
+                batch_size=config.inference_fcn_batch_size,
+                stage_timings=fcn_timings,
+            )
+            aligned = {key: np.zeros(len(candidate_pairs), dtype=value.dtype) for key, value in scored.items()}
+            for key, value in scored.items():
+                aligned[key][score_positions] = value
+            fcn_scores[family] = aligned
+        elif outputs:
+            fcn_scores[family] = {key: np.zeros(len(candidate_pairs), dtype=np.float32) for key in outputs}
+        else:
+            fcn_scores[family] = {}
 
     if config.rule_ordering == "learned_rrf":
         rule_scores, rule_metrics = apply_rule_scorer(
-            parts.rule_model, parts.rule_scope, profiles, rule_scores, config.rule_scorer_fusion_weight
+            parts.rule_model, parts.rule_scope, profiles, rule_scores, config.rule_scorer_fusion_weight,
+            chunk_size=config.inference_rule_gbdt_chunk_size,
         )
         metrics.update(rule_metrics)
     elif config.rule_ordering == "fcn":
@@ -585,7 +648,8 @@ def apply_orderings(
     fcn_signal = fcn_scores[config.content_fcn_family]["y_pred"] if config.content_fcn else None
     if ordering == "learned_rrf":
         pairs, content_metrics = apply_content_scorer(
-            parts.content_model, parts.content_scope, pairs, weight, rank_scope=scope
+            parts.content_model, parts.content_scope, pairs, weight, rank_scope=scope,
+            chunk_size=config.inference_content_gbdt_chunk_size,
         )
         metrics.update(content_metrics)
     elif ordering == "fcn":
@@ -594,27 +658,47 @@ def apply_orderings(
         pairs["retrieval_score"] = rrf_fuse(pairs, [fcn_signal], scope, weight)
     elif ordering == "ensemble":
         gbdt_signal, _, content_metrics = content_scorer_signal(
-            parts.content_model, parts.content_scope, pairs, scope
+            parts.content_model, parts.content_scope, pairs, scope,
+            chunk_size=config.inference_content_gbdt_chunk_size,
         )
         metrics.update(content_metrics)
-        ensemble_score = rrf_fuse(pairs, [gbdt_signal, fcn_signal], scope, weight)
         fcn_profiles = parts.fcn[config.content_fcn_family].profiles
         in_vocabulary = pairs["profile_id"].isin(fcn_profiles).to_numpy()
-        cold_score = rrf_fuse(pairs, [gbdt_signal], scope, weight)
-        pairs["retrieval_score"] = np.where(in_vocabulary, ensemble_score, cold_score)
+        warm_positions = np.flatnonzero(in_vocabulary)
+        cold_positions = np.flatnonzero(~in_vocabulary)
+        final_score = np.empty(len(pairs), dtype=np.float64)
+        if len(warm_positions):
+            warm_pairs = pairs.iloc[warm_positions]
+            final_score[warm_positions] = rrf_fuse(
+                warm_pairs, [gbdt_signal[warm_positions], fcn_signal[warm_positions]], scope, weight
+            )
+        if len(cold_positions):
+            cold_pairs = pairs.iloc[cold_positions]
+            final_score[cold_positions] = rrf_fuse(
+                cold_pairs, [gbdt_signal[cold_positions]], scope, weight
+            )
+        pairs["retrieval_score"] = final_score
         cold_profiles = set(pairs.loc[~in_vocabulary, "profile_id"].astype(str))
         metrics["fcn_oov_fallback_profiles"] = len(cold_profiles)
     elif ordering == "routed":
         in_vocabulary = pairs["profile_id"].isin(parts.fcn[config.content_fcn_family].profiles).to_numpy()
-        if config.routed_fallback == "learned_rrf":
+        warm_positions = np.flatnonzero(in_vocabulary)
+        cold_positions = np.flatnonzero(~in_vocabulary)
+        final_score = np.empty(len(pairs), dtype=np.float64)
+        if len(warm_positions):
+            final_score[warm_positions] = rrf_fuse(
+                pairs.iloc[warm_positions], [fcn_signal[warm_positions]], scope, weight
+            )
+        if config.routed_fallback == "learned_rrf" and len(cold_positions):
             fallback_pairs, content_metrics = apply_content_scorer(
-                parts.content_model, parts.content_scope, pairs, weight, rank_scope=scope
+                parts.content_model, parts.content_scope, pairs.iloc[cold_positions], weight, rank_scope=scope,
+                chunk_size=config.inference_content_gbdt_chunk_size,
             )
             metrics.update(content_metrics)
-            fallback = fallback_pairs["retrieval_score"].to_numpy(dtype=float)
-        else:
-            fallback = segment_content_scores(parts.segment, pairs)
-        pairs["retrieval_score"] = np.where(in_vocabulary, rrf_fuse(pairs, [fcn_signal], scope, weight), fallback)
+            final_score[cold_positions] = fallback_pairs["retrieval_score"].to_numpy(dtype=float)
+        elif len(cold_positions):
+            final_score[cold_positions] = segment_content_scores(parts.segment, pairs.iloc[cold_positions])
+        pairs["retrieval_score"] = final_score
         metrics["routed_profile_rate"] = float(pairs.loc[in_vocabulary, "profile_id"].nunique() / max(pairs["profile_id"].nunique(), 1))
     elif ordering == "segment":
         pairs["retrieval_score"] = segment_content_scores(parts.segment, pairs)
@@ -625,6 +709,11 @@ def apply_orderings(
             "content_ordering": ordering,
             "content_rank_scope": scope,
             "fcn_families": list(config.fcn_families),
+            "fcn_candidates_scored": fcn_scored_positions,
+            "fcn_candidates_skipped_fallback": fcn_skipped_positions,
+            "fcn_feature_seconds": fcn_timings["feature_seconds"],
+            "fcn_encoding_seconds": fcn_timings["encoding_seconds"],
+            "fcn_forward_seconds": fcn_timings["forward_seconds"],
         }
     )
     if parts.segment is not None:

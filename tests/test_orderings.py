@@ -89,7 +89,11 @@ def _fake_fcn(monkeypatch, scores):
     class Contract:
         categorical_features = {"profile_id": type("V", (), {"vocabulary": ["p1"]})()}
 
-    monkeypatch.setattr(orderings, "score_fcn", lambda fcn, scope, pairs, outputs: {o: scores for o in outputs})
+    def score(fcn, scope, pairs, outputs, **kwargs):
+        indexes = np.flatnonzero(pairs["profile_id"].astype(str).eq("p1").to_numpy())
+        return {o: np.asarray(scores)[indexes] for o in outputs}
+
+    monkeypatch.setattr(orderings, "score_fcn", score)
     return {"fcn_official": orderings.FcnModel("fcn_official", None, Contract())}
 
 
@@ -99,7 +103,7 @@ def test_routed_ordering_sends_only_profiles_in_the_fcn_vocabulary_to_fcn(monkey
     parts = orderings.OrderingParts(fcn=_fake_fcn(monkeypatch, fcn_scores))
     monkeypatch.setattr(
         "recsys_vnpt.content_scorer.apply_content_scorer",
-        lambda model, scope, frame, weight, rank_scope: (frame.assign(retrieval_score=-1.0), {}),
+        lambda model, scope, frame, weight, rank_scope, **kwargs: (frame.assign(retrieval_score=-1.0), {}),
     )
     config = orderings.OrderingConfig(
         rule_ordering="count", content_ordering="routed", content_rank_scope="profile"
@@ -111,6 +115,30 @@ def test_routed_ordering_sends_only_profiles_in_the_fcn_vocabulary_to_fcn(monkey
     assert ordered["retrieval_score"].iloc[:4].tolist() == pytest.approx(expected[:4].tolist())
     assert ordered["retrieval_score"].iloc[4:].tolist() == [-1.0, -1.0]
     assert metrics["routed_profile_rate"] == 0.5
+    assert metrics["fcn_candidates_scored"] == 4
+    assert metrics["fcn_candidates_skipped_fallback"] == 2
+
+
+def test_ensemble_skips_fcn_for_oov_profiles_and_preserves_warm_scores(monkeypatch):
+    pairs = _pairs()
+    fcn_scores = np.array([0.0, 0.0, 0.0, 9.0, 9.0, 0.0], dtype=np.float32)
+    parts = orderings.OrderingParts(fcn=_fake_fcn(monkeypatch, fcn_scores))
+    monkeypatch.setattr(
+        "recsys_vnpt.content_scorer.content_scorer_signal",
+        lambda model, scope, frame, rank_scope, **kwargs: (
+            np.zeros(len(frame)), np.ones(len(frame), dtype=bool), {}
+        ),
+    )
+    config = orderings.OrderingConfig(
+        rule_ordering="count", content_ordering="ensemble", content_rank_scope="profile"
+    )
+    ordered, _, metrics = orderings.apply_orderings(
+        config, parts, pairs["profile_id"].drop_duplicates(), pairs, pd.DataFrame(), pd.DataFrame()
+    )
+    expected = orderings.rrf_fuse(pairs.iloc[:4], [np.zeros(4), fcn_scores[:4]], "profile", 5.0)
+    assert ordered["retrieval_score"].iloc[:4].tolist() == pytest.approx(expected.tolist())
+    assert metrics["fcn_candidates_scored"] == 4
+    assert metrics["fcn_candidates_skipped_fallback"] == 2
 
 
 def test_segment_ordering_reorders_only_cold_profiles():

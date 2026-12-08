@@ -130,6 +130,31 @@ def test_vnpt_prepared_manifest_records_the_input_format(tmp_path):
     assert dataset.manifest["source_format"] == "vnpt"
 
 
+def test_retrain_config_without_cutoff_reuses_cutoff_saved_by_prepare(tmp_path):
+    prepare_config = _config(tmp_path, data_end_at="2025-02-20T23:59:59+07:00")
+    runtime_config = _config(tmp_path)
+    manifest = _manifest(runtime_config)
+    paths = prepared_dataset_paths(prepare_config, manifest)
+    _materialize_prepared_tree(paths, prepare_config.domain)
+    write_prepared_dataset_manifest(prepare_config, manifest, status="READY")
+
+    dataset = load_prepared_dataset(runtime_config, manifest)
+
+    assert dataset.manifest["data_end_at"] == "2025-02-20T23:59:59+07:00"
+
+
+def test_explicit_cutoff_mismatch_requires_prepare_again(tmp_path):
+    prepare_config = _config(tmp_path, data_end_at="2025-02-20T23:59:59+07:00")
+    mismatch_config = _config(tmp_path, data_end_at="2025-02-21T23:59:59+07:00")
+    manifest = _manifest(prepare_config)
+    paths = prepared_dataset_paths(prepare_config, manifest)
+    _materialize_prepared_tree(paths, prepare_config.domain)
+    write_prepared_dataset_manifest(prepare_config, manifest, status="READY")
+
+    with pytest.raises(BatchError, match="run prepare-data again"):
+        load_prepared_dataset(mismatch_config, manifest)
+
+
 def test_default_batch_id_does_not_change_prepared_dataset_cache_key(tmp_path):
     config = _config(tmp_path)
     manifest = _manifest(config)

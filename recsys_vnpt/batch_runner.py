@@ -350,13 +350,39 @@ def required_prepare_history_hours(config: BatchConfig) -> int:
     return temporal_hours + config.prepare_feature_warmup_hours
 
 
-def run_prepare_data_batch(config: BatchConfig, batch_id: str) -> dict[str, Any]:
+def run_prepare_data_batch(
+    config: BatchConfig, batch_id: str, data_end_at: str | None = None
+) -> dict[str, Any]:
     """Validate input and materialize the reusable canonical/temporal dataset."""
     def body(work: Path, status: BatchStatus) -> dict[str, Any]:
+        nonlocal config
         wait_for_ready(config.root("incoming_root") / batch_id, config.input_wait_seconds, config.poll_seconds)
         status.transition("VALIDATING_INPUT")
         validation_started = time.perf_counter()
         manifest = _validate_input(config, batch_id, verify_checksums=False)
+        cutoff_source = None
+        effective_cutoff = data_end_at if data_end_at is not None else config.data_end_at
+        if data_end_at is not None:
+            cutoff_source = "cli"
+        elif config.data_end_at is not None:
+            cutoff_source = "config"
+        elif manifest.source_format == "vnpt":
+            from recsys_vnpt.data_cutoff import resolve_data_end_at
+
+            try:
+                effective_cutoff, cutoff_source = resolve_data_end_at(
+                    config.root("incoming_root") / batch_id
+                )
+            except ValueError as error:
+                raise BatchError("CONFIG_INVALID", str(error)) from error
+        if effective_cutoff is not None:
+            from recsys_vnpt.canonical import normalize_data_end_at
+
+            normalize_data_end_at(effective_cutoff)
+        if effective_cutoff != config.data_end_at:
+            config = replace(config, data_end_at=effective_cutoff)
+        if effective_cutoff is not None:
+            status.log("data_end_at_resolved", data_end_at=effective_cutoff, source=cutoff_source)
         validation_seconds = time.perf_counter() - validation_started
         paths = prepared_dataset_paths(config, manifest)
         with _waiting_lock(
@@ -712,6 +738,7 @@ def _serving_context(
         with_scorers,
     )
 
+    data_started = time.perf_counter()
     context = load_serving_context(
         PROJECT_ROOT,
         config.domain,
@@ -732,6 +759,8 @@ def _serving_context(
         progress_callback=progress_callback,
         data_start_at=data_start_at,
     )
+    data_loading_seconds = time.perf_counter() - data_started
+    model_started = time.perf_counter()
     rule_model = content_model = None
     fcn = {}
     if bundle is not None:
@@ -741,7 +770,15 @@ def _serving_context(
         fcn = load_bundle_fcn(
             bundle, config.ordering.fcn_families, device=config.execution_device
         )
+    model_loading_seconds = time.perf_counter() - model_started
+    scoring_scope_started = time.perf_counter()
     context = with_scorers(context, config.ordering, rule_model, content_model, fcn)
+    context_timings = {
+        "data_loading_seconds": data_loading_seconds,
+        "model_loading_seconds": model_loading_seconds,
+        "scoring_scope_build_seconds": time.perf_counter() - scoring_scope_started,
+    }
+    context = replace(context, context_timings=context_timings)
     return context, _member_id_map(context.profiles)
 
 
@@ -791,7 +828,10 @@ def _run_shard(
     recommendation_metrics: dict[str, Any] = {}
     if profile_ids:
         pages, recommendation_metrics = recommend_profiles(context, profile_ids)
+    serialization_started = time.perf_counter()
     homepage, rule_content = serialize_assembled_output(pages, config.assembly)
+    serialization_seconds = time.perf_counter() - serialization_started
+    validation_started = time.perf_counter()
     validation = validate_client_output(
         homepage,
         rule_content,
@@ -805,7 +845,11 @@ def _run_shard(
             "OUTPUT_INVALID",
             f"shard {identity['shard']}: " + "; ".join(validation.errors[:5]),
         )
+    validation_seconds = time.perf_counter() - validation_started
+    grouping_started = time.perf_counter()
     grouping = build_profile_grouping(homepage, config.gid, member_ids)
+    grouping_seconds = time.perf_counter() - grouping_started
+    writing_started = time.perf_counter()
     lines = {
         "homepage.jsonl": "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in homepage),
         "rule_content.txt": rule_content,
@@ -813,6 +857,7 @@ def _run_shard(
     }
     for name, text in lines.items():
         atomic_write_text(directory / name, text)
+    writing_seconds = time.perf_counter() - writing_started
     success = {
         "identity": identity,
         "profiles": len(profile_ids),
@@ -821,6 +866,12 @@ def _run_shard(
         "pages_exported": len(homepage),
         "coldstart_fallback_profiles": int(recommendation_metrics.get("fcn_oov_fallback_profiles", 0)),
         "recommendation_metrics": recommendation_metrics,
+        "stage_timings": {
+            "serialization_seconds": serialization_seconds,
+            "output_validation_seconds": validation_seconds,
+            "grouping_seconds": grouping_seconds,
+            "output_write_seconds": writing_seconds,
+        },
         "serving_cutoff": str(context.cutoff),
         "files": {
             name: {
@@ -1171,11 +1222,21 @@ def run_inference_batch(
     from recsys_vnpt.canonical import latest_partitioned_interaction_at, normalize_data_end_at
 
     effective_data_end_at = data_end_at if data_end_at is not None else config.data_end_at
+    cutoff_source = "cli" if data_end_at is not None else "config" if config.data_end_at is not None else None
+    if effective_data_end_at is None:
+        manifest = _validate_input(config, batch_id)
+        prepared = load_prepared_dataset(config, manifest)
+        effective_data_end_at = prepared.manifest.get(
+            "data_end_at", prepared.manifest.get("preparation_config", {}).get("data_end_at")
+        )
+        if effective_data_end_at is not None:
+            cutoff_source = "prepared_dataset"
     cutoff = normalize_data_end_at(effective_data_end_at) if effective_data_end_at is not None else None
     if effective_data_end_at != config.data_end_at:
         config = replace(config, data_end_at=effective_data_end_at)
 
     def body(work: Path, status: BatchStatus) -> dict[str, Any]:
+        nonlocal config, cutoff
         timings: dict[str, float] = {}
         started = time.perf_counter()
         delivery = config.root("delivery_root")
@@ -1212,6 +1273,23 @@ def run_inference_batch(
         status.transition("LOADING_PREPARED_DATA", input_fingerprint=manifest.fingerprint)
         stage_started = time.perf_counter()
         prepared = load_prepared_dataset(config, manifest)
+        prepared_cutoff = prepared.manifest.get(
+            "data_end_at", prepared.manifest.get("preparation_config", {}).get("data_end_at")
+        )
+        if cutoff is not None and prepared_cutoff is not None:
+            requested_normalized = normalize_data_end_at(cutoff)
+            prepared_normalized = normalize_data_end_at(prepared_cutoff)
+            if requested_normalized != prepared_normalized:
+                raise BatchError(
+                    "CONFIG_INVALID",
+                    "requested data_end_at differs from the Prepared Dataset cutoff; "
+                    "run prepare-data again with the requested cutoff",
+                )
+        elif cutoff is None and prepared_cutoff is not None:
+            cutoff = normalize_data_end_at(prepared_cutoff)
+            config = replace(config, data_end_at=prepared_cutoff)
+        if cutoff is not None:
+            status.log("data_end_at_resolved", data_end_at=cutoff.isoformat(), source=cutoff_source or "prepared_dataset")
         data_root = prepared.artifact_root
         timings["prepared_data_validation_seconds"] = time.perf_counter() - stage_started
         status.log(
@@ -1243,7 +1321,7 @@ def run_inference_batch(
                 "end_at": inference_end_at.isoformat(),
                 "start_at": history_start_at.isoformat() if history_start_at is not None else None,
                 "inference_history_days": config.inference_history_days,
-                "cutoff_source": "data_end_at" if cutoff is not None else "latest_interaction",
+                "cutoff_source": cutoff_source or ("data_end_at" if cutoff is not None else "latest_interaction"),
             }
             status.log("inference_window", **window_details)
             normalized_model_path = (
@@ -1568,17 +1646,42 @@ def run_retrain_batch(
     from recsys_vnpt.serving import _interactions_loader
 
     effective_data_end_at = data_end_at if data_end_at is not None else config.data_end_at
+    cutoff_source = "cli" if data_end_at is not None else "config" if config.data_end_at is not None else None
+    if effective_data_end_at is None:
+        manifest = _validate_input(config, batch_id)
+        prepared = load_prepared_dataset(config, manifest)
+        effective_data_end_at = prepared.manifest.get(
+            "data_end_at", prepared.manifest.get("preparation_config", {}).get("data_end_at")
+        )
+        if effective_data_end_at is not None:
+            cutoff_source = "prepared_dataset"
     data_end = normalize_data_end_at(effective_data_end_at) if effective_data_end_at is not None else None
     if effective_data_end_at != config.data_end_at:
         config = replace(config, data_end_at=effective_data_end_at)
 
     def body(work: Path, status: BatchStatus) -> dict[str, Any]:
+        nonlocal config, data_end
         started = time.perf_counter()
         wait_for_ready(config.root("incoming_root") / batch_id, config.input_wait_seconds, config.poll_seconds)
         status.transition("VALIDATING_INPUT")
         manifest = _validate_input(config, batch_id)
         status.transition("LOADING_PREPARED_DATA", input_fingerprint=manifest.fingerprint)
         prepared = load_prepared_dataset(config, manifest)
+        prepared_cutoff = prepared.manifest.get(
+            "data_end_at", prepared.manifest.get("preparation_config", {}).get("data_end_at")
+        )
+        if data_end is not None and prepared_cutoff is not None:
+            if data_end != normalize_data_end_at(prepared_cutoff):
+                raise BatchError(
+                    "CONFIG_INVALID",
+                    "requested data_end_at differs from the Prepared Dataset cutoff; "
+                    "run prepare-data again with the requested cutoff",
+                )
+        elif data_end is None and prepared_cutoff is not None:
+            data_end = normalize_data_end_at(prepared_cutoff)
+            config = replace(config, data_end_at=prepared_cutoff)
+        if data_end is not None:
+            status.log("data_end_at_resolved", data_end_at=data_end.isoformat(), source=cutoff_source or "prepared_dataset")
         data_root = prepared.artifact_root
         status.log(
             "prepared_dataset_loaded",
