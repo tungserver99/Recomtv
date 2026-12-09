@@ -355,6 +355,7 @@ def _assemble_chunk(
     expanded = explode_content_rule_membership(
         pairs[["profile_id", "content_id", "type_id", "score"]],
         membership,
+        membership_is_normalized=True,
     )
     expanded = expanded.merge(
         profile_rule_scores,
@@ -393,6 +394,7 @@ def recommend_profiles(
     pairs = candidate_pairs.merge(
         context.content_types, on="content_id", how="left", suffixes=("", "_item")
     )
+    pairs["content_id"] = pairs["content_id"].astype("string")
     pairs["score"] = pairs["retrieval_score"].astype(float)
     # Build positional lookups once. Re-stringifying and scanning every row for
     # each page chunk multiplied assembly setup cost by the number of chunks.
@@ -420,7 +422,7 @@ def recommend_profiles(
             _assemble_chunk(
                 pair_chunk,
                 rule_chunk,
-                context.membership,
+                context.retrieval_index.membership_pairs,
                 context.rule_popularity,
                 context.assembly_config,
             )

@@ -157,6 +157,7 @@ def allocate_rule_contents(
         used: set[str] = set()
         rank_of_order = {rule_id: index for index, rule_id in enumerate(rule_order)}
         taken: dict[str, list[str]] = {rule_id: [] for rule_id in rule_order}
+        taken_content: dict[str, set[str]] = {rule_id: set() for rule_id in rule_order}
         cursor: dict[str, int] = {rule_id: 0 for rule_id in rule_order}
 
         def _next(rule_id: str) -> tuple[str, float] | None:
@@ -167,7 +168,7 @@ def allocate_rule_contents(
             )
             while index < len(items):
                 _, content_id, score = items[index]
-                if (skip_used and content_id in used) or content_id in taken[rule_id]:
+                if (skip_used and content_id in used) or content_id in taken_content[rule_id]:
                     index += 1
                     continue
                 cursor[rule_id] = index
@@ -180,6 +181,7 @@ def allocate_rule_contents(
             if nxt is None:
                 return False
             taken[rule_id].append(nxt[0])
+            taken_content[rule_id].add(nxt[0])
             used.add(nxt[0])
             cursor[rule_id] += 1
             return True
@@ -201,7 +203,7 @@ def allocate_rule_contents(
                 head: list[float] = []
                 while index < len(items) and len(head) < 2:
                     _, content_id, score = items[index]
-                    if content_id not in used and content_id not in taken[rule_id]:
+                    if content_id not in used and content_id not in taken_content[rule_id]:
                         head.append(score)
                     index += 1
                 if not head:
@@ -235,8 +237,9 @@ def allocate_rule_contents(
                 for _, content_id, _ in rules[rule_id]:
                     if len(taken[rule_id]) >= config.min_contents:
                         break
-                    if content_id not in taken[rule_id]:
+                    if content_id not in taken_content[rule_id]:
                         taken[rule_id].append(content_id)
+                        taken_content[rule_id].add(content_id)
                         used.add(content_id)
         remaining = budget - sum(len(v) for v in taken.values())
         # A heap over each rule's next candidate keeps the marginal allocation
@@ -266,6 +269,7 @@ def allocate_rule_contents(
                 )
                 continue
             taken[rule_id].append(content_id)
+            taken_content[rule_id].add(content_id)
             used.add(content_id)
             cursor[rule_id] += 1
             remaining -= 1
@@ -689,15 +693,23 @@ def rank_scored_rules_and_all_with_diagnostics(
 def explode_content_rule_membership(
     scored_contents: pd.DataFrame,
     membership: pd.DataFrame,
+    *,
+    membership_is_normalized: bool = False,
 ) -> pd.DataFrame:
     required_scores = {"profile_id", "content_id", "type_id", "score"}
     required_membership = {"content_id", "rule_id"}
     if not required_scores.issubset(scored_contents) or not required_membership.issubset(membership):
         raise ValueError("membership expansion requires scored profile/content rows and content/rule rows")
-    scores = scored_contents.copy()
-    rules = membership[["content_id", "rule_id"]].drop_duplicates().copy()
-    scores["content_id"] = scores["content_id"].astype("string")
-    rules["content_id"] = rules["content_id"].astype("string")
+    if membership_is_normalized:
+        # Serving passes the de-duplicated, string-normalized lookup held by
+        # RetrievalIndex. Candidate content IDs are already canonical strings.
+        scores = scored_contents
+        rules = membership
+    else:
+        scores = scored_contents.copy()
+        rules = membership[["content_id", "rule_id"]].drop_duplicates().copy()
+        scores["content_id"] = scores["content_id"].astype("string")
+        rules["content_id"] = rules["content_id"].astype("string")
     return scores.merge(rules, on="content_id", how="inner")
 
 

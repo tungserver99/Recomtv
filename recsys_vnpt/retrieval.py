@@ -734,6 +734,7 @@ class RetrievalIndex:
     """
 
     expanded: pd.DataFrame
+    membership_pairs: pd.DataFrame
     eligible_rules: set[str]
     content_tags: dict[str, set[str]]
     base_rule_score: pd.Series
@@ -804,6 +805,8 @@ def prepare_retrieval_index(
 ) -> RetrievalIndex:
     retrieval_started = time.perf_counter()
     expanded = _normalize_catalog(contents, membership, popularity)
+    membership_pairs = membership[["content_id", "rule_id"]].astype(str).drop_duplicates()
+    membership_pairs["content_id"] = membership_pairs["content_id"].astype("string")
     counts = expanded.groupby("rule_id")["content_id"].nunique()
     eligible_rules = set(
         counts[counts >= config.minimum_rule_contents].index.astype(str)
@@ -956,6 +959,7 @@ def prepare_retrieval_index(
     index_preparation_seconds = time.perf_counter() - index_started
     return RetrievalIndex(
         expanded=expanded,
+        membership_pairs=membership_pairs,
         eligible_rules=eligible_rules,
         content_tags=content_tags,
         base_rule_score=base_rule_score,
@@ -1022,9 +1026,9 @@ def build_personalized_candidate_pools(
     requested_history = index.history_index.select(history, requested_profile_ids)
 
     history_rules = (
-        requested_history[["profile_id", "content_id"]]
+        requested_history[["profile_id", "content_id"]].astype("string")
         .merge(
-            membership[["content_id", "rule_id"]].astype(str).drop_duplicates(),
+            index.membership_pairs,
             on="content_id",
             how="inner",
         )
@@ -1159,7 +1163,7 @@ def build_personalized_candidate_pools(
         time.perf_counter() - index_started
     )
     profile_loop_started = time.perf_counter()
-    for profile_id in profiles["profile_id"].astype(str).drop_duplicates():
+    for profile_id in requested_profile_ids:
         events = rule_events.get(profile_id, {})
         scored_rules = [
             (

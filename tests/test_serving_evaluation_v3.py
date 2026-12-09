@@ -75,6 +75,25 @@ def test_shared_retrieval_index_gives_each_shard_the_same_candidates():
     pd.testing.assert_frame_equal(ordered(together), ordered(pd.concat(shards)))
 
 
+def test_retrieval_index_caches_normalized_unique_membership_pairs():
+    contents, membership = _catalog()
+    membership = pd.concat([membership, membership.iloc[[0]]], ignore_index=True)
+
+    index = prepare_retrieval_index(
+        contents,
+        membership,
+        {f"c{i:02d}": i for i in range(24)},
+        config=RetrievalConfig(candidate_budget=200, candidate_rules=20, reserved_per_rule=10),
+    )
+
+    expected = membership[["content_id", "rule_id"]].astype(str).drop_duplicates()
+    expected["content_id"] = expected["content_id"].astype("string")
+    pd.testing.assert_frame_equal(
+        index.membership_pairs.reset_index(drop=True),
+        expected.reset_index(drop=True),
+    )
+
+
 def test_personalized_retrieval_reports_actual_k_and_profile_recall():
     contents, membership = _catalog()
     profiles = pd.DataFrame({"profile_id": ["p1", "p2"]})

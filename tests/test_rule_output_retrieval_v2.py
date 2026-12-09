@@ -11,7 +11,11 @@ from recsys_vnpt.retrieval import (
     build_candidate_pool,
     profile_rule_affinity_scores,
 )
-from recsys_vnpt.rule_assembly import SPECIAL_RULES, assemble_recommendations
+from recsys_vnpt.rule_assembly import (
+    SPECIAL_RULES,
+    assemble_recommendations,
+    explode_content_rule_membership,
+)
 
 
 def _catalog_fixture(rule_count=22, contents_per_rule=12):
@@ -230,6 +234,65 @@ def test_page_dedup_keeps_every_rule_at_minimum_without_repeats():
     assert set(sizes) == {10}
     assert len(contents) == 200
     assert len(set(contents)) == 200  # no content repeats anywhere on the page
+
+
+def test_balanced_regret_preserves_rule_and_content_order():
+    from recsys_vnpt.rule_assembly import RuleAssemblyConfig
+
+    candidates = pd.DataFrame(
+        [
+            {"profile_id": "p1", "rule_id": "1", "content_id": "a", "type_id": "2", "score": 100, "rule_score": 100},
+            {"profile_id": "p1", "rule_id": "1", "content_id": "x", "type_id": "2", "score": 99, "rule_score": 100},
+            {"profile_id": "p1", "rule_id": "1", "content_id": "y", "type_id": "2", "score": 98, "rule_score": 100},
+            {"profile_id": "p1", "rule_id": "2", "content_id": "a", "type_id": "2", "score": 90, "rule_score": 90},
+            {"profile_id": "p1", "rule_id": "2", "content_id": "b", "type_id": "2", "score": 88, "rule_score": 90},
+            {"profile_id": "p1", "rule_id": "2", "content_id": "z", "type_id": "2", "score": 87, "rule_score": 90},
+        ]
+    )
+    config = RuleAssemblyConfig(
+        normal_rule_count=2,
+        contents_per_rule=1,
+        contents_per_rule_max=2,
+        page_content_budget=4,
+        page_dedup="balanced_regret",
+    )
+
+    rules = assemble_recommendations(candidates, config=config)["p1"]["normal_rules"]
+
+    assert [rule["rule_id"] for rule in rules] == ["1", "2"]
+    assert [[item["content_id"] for item in rule["contents"]] for rule in rules] == [
+        ["x", "y"],
+        ["a", "b"],
+    ]
+
+
+def test_pre_normalized_membership_expansion_matches_raw_input():
+    scored = pd.DataFrame(
+        [
+            {"profile_id": "p1", "content_id": "c1", "type_id": "2", "score": 1.0},
+            {"profile_id": "p2", "content_id": "c1", "type_id": "2", "score": 2.0},
+            {"profile_id": "p1", "content_id": "c2", "type_id": "2", "score": 3.0},
+        ]
+    )
+    membership = pd.DataFrame(
+        [
+            {"content_id": "c1", "rule_id": "1"},
+            {"content_id": "c1", "rule_id": "1"},
+            {"content_id": "c1", "rule_id": "2"},
+            {"content_id": "c2", "rule_id": "2"},
+        ]
+    )
+    normalized = membership[["content_id", "rule_id"]].astype(str).drop_duplicates()
+    normalized["content_id"] = normalized["content_id"].astype("string")
+    prepared_scored = scored.copy()
+    prepared_scored["content_id"] = prepared_scored["content_id"].astype("string")
+
+    expected = explode_content_rule_membership(scored, membership)
+    actual = explode_content_rule_membership(
+        prepared_scored, normalized, membership_is_normalized=True
+    )
+
+    pd.testing.assert_frame_equal(actual, expected)
 
 
 def test_marginal_allocation_varies_rule_length_within_bounds_and_budget():
